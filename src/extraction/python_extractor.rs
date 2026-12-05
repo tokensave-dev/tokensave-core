@@ -984,13 +984,10 @@ impl PythonExtractor {
             .node_stack
             .iter()
             .rposition(|(_, id)| id.starts_with("class:"))?;
-        let mut parts = vec![state.file_path.as_str()];
-        parts.extend(
-            state.node_stack[..=idx]
-                .iter()
-                .map(|(name, _)| name.as_str()),
-        );
-        Some(parts.join("::"))
+        Some(crate::extraction::ts_state::scoped_qualified_name(
+            &state.file_path,
+            &state.node_stack[..=idx],
+        ))
     }
 
     /// `self.name` or `cls.name` -> `name`. Any other node -> None.

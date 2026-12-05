@@ -189,11 +189,7 @@ impl ExtractionState {
 
     /// Returns the current qualified name prefix from the node stack.
     pub(crate) fn qualified_prefix(&self) -> String {
-        let mut parts = vec![self.file_path.clone()];
-        for (name, _) in &self.node_stack {
-            parts.push(name.clone());
-        }
-        parts.join("::")
+        scoped_qualified_name(&self.file_path, &self.node_stack)
     }
 
     /// Returns the current parent node ID, or None if at file root level.
@@ -285,4 +281,19 @@ pub(crate) fn find_descendant_by_kind<'a>(node: TsNode<'a>, kind: &str) -> Optio
 /// Returns true if the node has a direct child of the given kind.
 pub(crate) fn has_child_kind(node: TsNode<'_>, kind: &str) -> bool {
     find_child_by_kind(node, kind).is_some()
+}
+
+/// Qualified name of the innermost scope in `scopes`, a `(name, node id)`
+/// stack: the file path followed by each scope name, joined with `::`.
+///
+/// Extractors push the file node first, and its name is the file path, which
+/// already starts the result, so it is not repeated (#1310).
+pub(crate) fn scoped_qualified_name(file_path: &str, scopes: &[(String, String)]) -> String {
+    let scopes = match scopes.split_first() {
+        Some(((name, _), rest)) if name == file_path => rest,
+        _ => scopes,
+    };
+    let mut parts = vec![file_path];
+    parts.extend(scopes.iter().map(|(name, _)| name.as_str()));
+    parts.join("::")
 }

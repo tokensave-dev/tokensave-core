@@ -1276,6 +1276,23 @@ impl CSharpExtractor {
         }
     }
 
+    /// Node kind of a record declaration: a `record struct` is a value type
+    /// and is stored as a [`NodeKind::Struct`], a `record` or `record class`
+    /// as a [`NodeKind::Record`]. tree-sitter-c-sharp 0.23 parses both as
+    /// `record_declaration` and marks the value type with a `struct` token.
+    fn record_node_kind(node: TsNode<'_>) -> NodeKind {
+        let mut cursor = node.walk();
+        let is_struct = node.kind() == "record_struct_declaration"
+            || node
+                .children(&mut cursor)
+                .any(|child| !child.is_named() && child.kind() == "struct");
+        if is_struct {
+            NodeKind::Struct
+        } else {
+            NodeKind::Record
+        }
+    }
+
     /// Extract a record declaration.
     fn visit_record(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
@@ -1287,11 +1304,12 @@ impl CSharpExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Record, &name, start_line);
+        let kind = Self::record_node_kind(node);
+        let id = generate_node_id(&state.file_path, &kind, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
-            kind: NodeKind::Record,
+            kind,
             name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
@@ -1337,7 +1355,7 @@ impl CSharpExtractor {
 
         // Extract base list (record class can extend a base record and implement interfaces;
         // record struct can only implement interfaces).
-        let is_record_class = node.kind() != "record_struct_declaration";
+        let is_record_class = Self::record_node_kind(node) == NodeKind::Record;
         Self::extract_base_list(state, node, &id, is_record_class);
 
         // Visit positional primary-constructor parameters (synthesized public init properties)
@@ -1799,15 +1817,19 @@ impl CSharpExtractor {
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                if child.is_named()
-                    && (child.kind() == "identifier"
-                        || child.kind() == "generic_name"
-                        || child.kind() == "qualified_name")
-                {
+                // `record R(int X) : Base(X)` wraps the base in a
+                // `primary_constructor_base_type` with the constructor
+                // arguments (#1310).
+                let base = match child.kind() {
+                    "identifier" | "generic_name" | "qualified_name" => Some(child),
+                    "primary_constructor_base_type" => child.child_by_field_name("type"),
+                    _ => None,
+                };
+                if let Some(base) = base.filter(TsNode::is_named) {
                     // `IProducer<TRecord>` names the type `IProducer`; the
                     // type arguments would keep the ref from ever matching
                     // the declaration (#643).
-                    let type_name = strip_type_arguments(&state.node_text(child));
+                    let type_name = strip_type_arguments(&state.node_text(base));
                     // A class's first base may be a class or an interface;
                     // the syntax cannot tell them apart, so it is recorded as
                     // `Extends` and the resolver turns it into `Implements`
@@ -1823,8 +1845,8 @@ impl CSharpExtractor {
                         from_node_id: type_id.to_string(),
                         reference_name: type_name,
                         reference_kind: edge_kind,
-                        line: child.start_position().row as u32,
-                        column: child.start_position().column as u32,
+                        line: base.start_position().row as u32,
+                        column: base.start_position().column as u32,
                         file_path: state.file_path.clone(),
                     });
                 }
@@ -2126,7 +2148,9 @@ impl CSharpExtractor {
                         }
                         "constructor_declaration" => NodeKind::Constructor,
                         "property_declaration" => NodeKind::CSharpProperty,
-                        "record_declaration" | "record_struct_declaration" => NodeKind::Record,
+                        "record_declaration" | "record_struct_declaration" => {
+                            Self::record_node_kind(sibling)
+                        }
                         "delegate_declaration" => NodeKind::Delegate,
                         "event_declaration" | "event_field_declaration" => NodeKind::Event,
                         _ => return None,
