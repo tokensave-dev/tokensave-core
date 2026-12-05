@@ -44,6 +44,20 @@ Rules:
   `tokensave-dev` repository. When it is unclear which repository a change
   belongs to, ask the maintainer before implementing it.
 
+## Releases are published to crates.io only
+
+crates.io is the single source of truth for tokensave-core releases.
+
+- Publish a release only with `cargo publish`, from a commit merged to
+  `main`, after the version bump has landed through a pull request.
+- Do not publish binaries, archives, `.crate` files or other release assets
+  on GitHub, and do not add workflows that build or upload them. A git tag
+  `v<version>` may mark the published commit, but a GitHub release must not
+  carry downloadable artifacts.
+- Consumers, including the CLI, depend on the exact crates.io version, never
+  on a GitHub download, git revision or path, except for a temporary
+  `[patch.crates-io]` in an unmerged pull request.
+
 ## Work on tokensave-cli from its own checkout
 
 When a task moves to tokensave-cli and TokenSave is installed, move the agent

@@ -22,6 +22,8 @@ cargo test --locked --no-default-features --features lite
 cargo check --locked --all-targets --no-default-features --features medium
 ```
 
-Core and the CLI have independent version numbers. Publish the tested core
-crate first, then update the CLI's exact version requirement and lockfile.
-Validate the CLI's packaged installation before releasing the CLI.
+Releases are published to crates.io only; GitHub carries no release binaries
+or other release assets (see [AGENTS.md](AGENTS.md)). Core and the CLI have
+independent version numbers. Publish the tested core crate first, then update
+the CLI's exact version requirement and lockfile. Validate the CLI's packaged
+installation before releasing the CLI.
