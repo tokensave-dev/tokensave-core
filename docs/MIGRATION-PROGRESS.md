@@ -1,7 +1,11 @@
 # TokenSave Core extraction — implementation progress
 
-Living document. Update after every significant stage so another agent can
-resume. All work is **local only**: nothing is pushed, no PR, no publish.
+Core extraction is merged in [PR #3](https://github.com/tokensave-dev/tokensave-core/pull/3).
+[Core 0.1.0](https://crates.io/crates/tokensave-core/0.1.0) is published from
+`97ae508` and includes the C#/.NET 11 port. The CLI integration is tracked
+in [issue #1312](https://github.com/tokensave-dev/tokensave-cli/issues/1312).
+It starts from current CLI master and pins the published registry crate.
+The sections below record the earlier extraction prototype and its results.
 
 ## Repositories and branches
 
@@ -170,28 +174,12 @@ no user index, agent config or `~/.tokensave` state was touched.
 - Pre-existing, unrelated: syncing 10 changed files (~19.5 s) is slower than
   a full index (~11.5 s) in every implementation.
 
-## Known blockers before any remote change
+## Remaining CLI validation
 
-- CI checks out only the CLI repo: the path dependency does not resolve
-  there. Needs a pinned sibling checkout in CI or a published core.
-- `cargo package`/publish of the CLI needs a versioned core dependency.
-- `tokensave-core` is private while the CLI is public; the CLI now names the
-  crate (dependency, docs, commit messages). Decide visibility before pushing.
-
-## Local commits
-
-| Repo | Branch | Commits (oldest first) |
-|---|---|---|
-| tokensave-core | `feature/engine-extraction` | `77b4eb1` build, `164e8c7` feat (extraction), `801a487` refactor (visibility), `0aa4340` test (env policy), `ef7e29b` docs (architecture), then this docs/bench commit |
-| tokensave-cli | `feature/tokensave-core-integration` | `ff0b45fd` refactor, `7c295668` test, `3b044ceb` docs |
-
-Nothing has been pushed; no PR, release or publish.
-
-## Next recommended action
-
-1. Review both branches locally (architecture review).
-2. Decide `tokensave-core` visibility and license (MIT inherited) before any
-   push; the public CLI now names the crate.
-3. Make CI resolve the core (pinned sibling checkout, or publish the crate)
-   and switch the CLI to a versioned dependency (`docs/TOKENSAVE-CORE.md`).
-4. Move query logic out of MCP handlers into core APIs before plugins need it.
+- Run the full CLI CI matrix and a packaged install from the registry
+  dependency. Validate an existing stable index and compare fixed search
+  and context queries before and after the integration.
+- Keep CLI integration tests near the CLI entry points. Move any remaining
+  engine-only coverage to core as the relevant modules change.
+- Publish future core and CLI releases in dependency order. Core keeps an
+  independent version and the CLI pins the reviewed registry release.
