@@ -34,9 +34,10 @@ impl BranchLease<'_> {
         self.graph().is_some()
     }
 
-    /// Set when the served index could not be refreshed because another
-    /// sync held the lock past the wait. Names the branch whose index is
-    /// served and how old it is.
+    /// Set when the served index could not be refreshed: another sync held
+    /// the lock past the wait (names the branch and the index age), or more
+    /// files changed than an automatic refresh takes on (names the count and
+    /// `tokensave sync`).
     pub fn freshness_warning(&self) -> Option<&str> {
         self.warning.as_deref()
     }
@@ -83,11 +84,21 @@ impl BranchRuntime {
                 && previous.fallback_warning.is_none()
                 && current_timestamp().saturating_sub(previous.last_sync_timestamp().await) >= 30
             {
-                if let AutoSyncScope::Sync(stale) = previous.find_stale_files_bounded().await {
-                    let outcome = previous
-                        .refresh_if_stale_bounded(&stale, self.lock_wait)
-                        .await?;
-                    lease.warning = stale_snapshot_warning(previous, outcome, self.lock_wait).await;
+                match previous.find_stale_files_bounded().await {
+                    AutoSyncScope::Sync(stale) => {
+                        let outcome = previous
+                            .refresh_if_stale_bounded(&stale, self.lock_wait)
+                            .await?;
+                        lease.warning =
+                            stale_snapshot_warning(previous, outcome, self.lock_wait).await;
+                    }
+                    // Too many changes for an automatic refresh: serve the
+                    // index, but say that it is incomplete instead of
+                    // presenting it as current (tokensave-cli#1337).
+                    AutoSyncScope::TooManyStale { count, limit } => {
+                        lease.warning = Some(incomplete_index_warning(previous, count, limit));
+                    }
+                    _ => {}
                 }
             }
             return Ok(lease);
@@ -126,6 +137,20 @@ impl BranchRuntime {
         }
         Ok(lease)
     }
+}
+
+/// The warning for a served index with more changed files than an automatic
+/// refresh takes on.
+fn incomplete_index_warning(graph: &TokenSave, count: usize, limit: usize) -> String {
+    let branch = graph
+        .serving_branch()
+        .or(graph.active_branch())
+        .unwrap_or("the default index");
+    format!(
+        "the index of branch '{branch}' is incomplete: {count} changed files are not indexed \
+         yet (over the {limit}-file limit for an automatic sync), so results may miss symbols \
+         and files. Run `tokensave sync` in the project to complete the index."
+    )
 }
 
 /// The warning for an index that a refresh could not update, or `None` when
@@ -503,6 +528,51 @@ mod tests {
         explicit.sync().await.unwrap();
         let lease = runtime.lease(&initial).await.unwrap();
         assert_eq!(lease.graph().unwrap().active_branch(), Some("large-change"));
+    }
+
+    #[tokio::test]
+    async fn a_switched_context_past_the_limit_is_served_with_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial = project(tmp.path()).await;
+        let mut config = load_config(tmp.path()).unwrap();
+        config.max_auto_sync_files = 2;
+        save_config(tmp.path(), &config).unwrap();
+        switch_to_feature(tmp.path());
+        let runtime = BranchRuntime::default();
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(lease.is_switched());
+        assert!(lease.freshness_warning().is_none());
+        drop(lease);
+
+        // The branch moves on by more files than an automatic refresh takes.
+        for i in 0..5 {
+            std::fs::write(tmp.path().join(format!("more{i}.rs")), "fn more() {}\n").unwrap();
+        }
+        let feature = TokenSave::open(tmp.path()).await.unwrap();
+        feature.db.set_metadata("last_sync_at", "1").await.unwrap();
+        drop(feature);
+        let lease = runtime.lease(&initial).await.unwrap();
+        let warning = lease.freshness_warning().expect("incomplete index warning");
+        assert!(warning.contains("'feature' is incomplete"), "{warning}");
+        assert!(warning.contains("5 changed files"), "{warning}");
+        assert!(warning.contains("`tokensave sync`"), "{warning}");
+        assert!(lease
+            .graph()
+            .unwrap()
+            .db
+            .get_file("more0.rs")
+            .await
+            .unwrap()
+            .is_none());
+        drop(lease);
+
+        // An explicit sync completes it, and the warning goes away.
+        let explicit = TokenSave::open(tmp.path()).await.unwrap();
+        explicit.sync().await.unwrap();
+        explicit.db.set_metadata("last_sync_at", "1").await.unwrap();
+        drop(explicit);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(lease.freshness_warning().is_none());
     }
 
     #[tokio::test]
