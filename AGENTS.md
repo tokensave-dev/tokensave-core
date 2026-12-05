@@ -43,3 +43,24 @@ Rules:
 - Push branches to the contributor's fork, never to a branch in a
   `tokensave-dev` repository. When it is unclear which repository a change
   belongs to, ask the maintainer before implementing it.
+
+## Work on tokensave-cli from its own checkout
+
+When a task moves to tokensave-cli and TokenSave is installed, move the agent
+session to a local tokensave-cli checkout before exploring or editing CLI
+code, so TokenSave keeps serving the graph of the code being changed. The MCP
+server, hooks and freshness checks of a session started here cover this
+repository only, so CLI code read from here comes from a stale or missing
+index.
+
+- Start or switch the session in the tokensave-cli checkout (for example, a
+  new agent session opened in that directory, or the agent's own worktree or
+  project-switching feature). Clone the contributor's fork of tokensave-cli
+  if no checkout exists.
+- If the checkout has no index yet, initialize it with `tokensave init` there
+  before relying on TokenSave tools.
+- If the session cannot move, pass the checkout's absolute path as
+  `graph_root` to the TokenSave tools instead, and say that the index of the
+  other project is not kept fresh by this session's hooks.
+- Return to this repository for the engine side of a change that crosses the
+  boundary. tokensave-cli's `AGENTS.md` carries the reverse rule.
