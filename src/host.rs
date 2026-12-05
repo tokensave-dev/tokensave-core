@@ -157,7 +157,8 @@ pub fn bump_kind(old: &str, new: &str) -> BumpKind {
 
 /// Returns true if `latest` is strictly newer than `current` using semver comparison.
 /// Handles pre-release suffixes (e.g. "2.5.0-beta.1") by stripping them for the
-/// base version comparison, then comparing pre-release tags lexicographically.
+/// base version comparison, then comparing pre-release tags by semver
+/// precedence (`rc.2 < rc.10`).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     let parse = parse_version;
 
@@ -174,7 +175,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
             }
             // Same base version, same channel
             match (cpre, lpre) {
-                (Some(a), Some(b)) => b > a,
+                (Some(a), Some(b)) => compare_prerelease(b, a) == std::cmp::Ordering::Greater,
                 _ => false,
             }
         }
@@ -182,9 +183,49 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+/// Compares two prerelease strings by semver precedence (§11.4): fields are
+/// compared left to right, numerically when both are numeric; numeric fields
+/// rank below alphanumeric ones, and a shorter prefix ranks first.
+pub fn compare_prerelease(lhs: &str, rhs: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let numeric = |field: &str| {
+        (!field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| field.parse::<u128>().ok())
+            .flatten()
+    };
+    let mut lhs_fields = lhs.split('.');
+    let mut rhs_fields = rhs.split('.');
+    loop {
+        let (lhs_field, rhs_field) = match (lhs_fields.next(), rhs_fields.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(lhs_field), Some(rhs_field)) => (lhs_field, rhs_field),
+        };
+        let order = match (numeric(lhs_field), numeric(rhs_field)) {
+            (Some(lhs_number), Some(rhs_number)) => lhs_number.cmp(&rhs_number),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => lhs_field.cmp(rhs_field),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prerelease_ordering_uses_semver_precedence() {
+        assert!(is_newer_version("8.0.0-rc.2", "8.0.0-rc.10"));
+        assert!(!is_newer_version("8.0.0-rc.10", "8.0.0-rc.2"));
+        assert!(is_newer_version("8.0.0-alpha.9", "8.0.0-beta.1"));
+        assert!(is_newer_version("8.0.0-rc.1", "8.0.0-rc.1.1"));
+        assert_eq!(bump_kind("8.0.0-rc.2", "8.0.0-rc.10"), BumpKind::Patch);
+    }
 
     #[test]
     fn default_host_version_is_a_stable_cli_release() {
