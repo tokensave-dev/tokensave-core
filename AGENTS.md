@@ -40,6 +40,12 @@ Rules:
   its tests first, publish it, then update the CLI's exact core version and
   lockfile with CLI integration tests. Open one pull request per repository
   and link them to each other.
+- Track an issue that covers both repositories in tokensave-cli only. The
+  tokensave-cli issue is the single source of truth for the change's scope,
+  status, linked pull requests and summaries. Do not open a duplicate issue
+  here; reference it from this repository's pull request as
+  `Refs tokensave-dev/tokensave-cli#N`. Keep issues here for engine-only work.
+  tokensave-cli's `AGENTS.md` carries the same rule.
 - Push branches to the contributor's fork, never to a branch in a
   `tokensave-dev` repository. When it is unclear which repository a change
   belongs to, ask the maintainer before implementing it.
