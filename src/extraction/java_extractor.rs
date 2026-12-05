@@ -52,11 +52,7 @@ impl ExtractionState {
 
     /// Returns the current qualified name prefix from the node stack.
     fn qualified_prefix(&self) -> String {
-        let mut parts = vec![self.file_path.clone()];
-        for (name, _) in &self.node_stack {
-            parts.push(name.clone());
-        }
-        parts.join("::")
+        crate::extraction::ts_state::scoped_qualified_name(&self.file_path, &self.node_stack)
     }
 
     /// Returns the current parent node ID, or None if at file root level.

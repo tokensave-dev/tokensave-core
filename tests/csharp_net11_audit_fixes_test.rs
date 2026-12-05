@@ -642,3 +642,38 @@ public class Runner
     assert_eq!(diags[1].code.as_deref(), Some("CS0103"));
     assert_eq!(diags[1].line, 17);
 }
+
+/// File path the record checks extract from.
+const SHOP_FILE: &str = "src/Shop.cs";
+
+#[test]
+fn csharp_record_structs_are_structs_and_record_bases_keep_arguments() {
+    let source = "namespace Shop {\n\
+        public readonly record struct PriceLine(decimal Amount) : IComparable<PriceLine>;\n\
+        public record class Order(int Id) : BaseOrder(Id), IAudited;\n\
+        }\n";
+    let result = CSharpExtractor.extract(SHOP_FILE, source);
+    let kind_of = |name: &str| {
+        result
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .map(|n| n.kind.clone())
+    };
+    assert_eq!(kind_of("PriceLine"), Some(NodeKind::Struct));
+    assert_eq!(kind_of("Order"), Some(NodeKind::Record));
+    // A record struct keeps its positional properties.
+    assert_eq!(kind_of("Amount"), Some(NodeKind::CSharpProperty));
+
+    let refs: Vec<(EdgeKind, &str)> = result
+        .unresolved_refs
+        .iter()
+        .filter(|r| matches!(r.reference_kind, EdgeKind::Extends | EdgeKind::Implements))
+        .map(|r| (r.reference_kind, r.reference_name.as_str()))
+        .collect();
+    // A record struct can only implement interfaces.
+    assert!(refs.contains(&(EdgeKind::Implements, "IComparable")));
+    // `BaseOrder(Id)` passes constructor arguments to the base record.
+    assert!(refs.contains(&(EdgeKind::Extends, "BaseOrder")));
+    assert!(refs.contains(&(EdgeKind::Implements, "IAudited")));
+}
