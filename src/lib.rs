@@ -77,6 +77,7 @@ pub mod quality_diff;
 pub mod redundancy;
 pub mod resolution;
 pub mod runtime_telemetry;
+pub mod search_fallback;
 pub mod servers;
 pub mod state_dir;
 pub mod sync;

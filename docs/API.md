@@ -72,11 +72,57 @@ async fn main() -> tokensave_core::errors::Result<()> {
 | `profile::{Profiler, set_flush_hook, ...}` | Opt-in profiling; the engine never touches the network. |
 | `cancel` | Process-wide cancellation flag polled by long operations. |
 | `errors::{TokenSaveError, Result}` | Error type for every fallible call. |
+| `search_fallback::SearchFallback` | Agent-independent native-search fallback policy for hooks, the MCP server and plugins: one-shot per-query grants, bounded retries, circuit breaker with automatic recovery (#1258). See below. |
 
 Everything else is public because the CLI's MCP layer uses it, not because it
 is a stable contract: `extraction::*` internals, `resolution::*`,
 `db::queries`, `redundancy::tokenize`, `cpu::CpuUsage::run`, and the
 `#[doc(hidden)]` `debug_log`.
+
+## Native-search fallback
+
+`search_fallback` decides when an agent may use native `grep`/`rg` instead
+of TokenSave, so integrations do not depend on the agent following prompts.
+State lives in the project state directory (`config::get_tokensave_dir`), so
+it is per repository and per worktree, and is shared by the short-lived hook
+processes through a lock file.
+
+```rust
+use std::time::SystemTime;
+use tokensave_core::search_fallback::{NativeDecision, SearchFallback, SearchOutcome};
+
+let fallback = SearchFallback::new(tokensave_core::config::get_tokensave_dir(root));
+
+// Producer (MCP server, or a hook that probes the index) after a query:
+fallback.record(session, "handle_request", SearchOutcome::Empty, SystemTime::now())?;
+
+// Hook, before denying a native search it would steer to TokenSave:
+match fallback.decide_native(session, "handle_request", SystemTime::now())? {
+    NativeDecision::AllowNative { .. } => { /* let the native search run */ }
+    NativeDecision::PreferTokensave { .. } => { /* normal redirect policy */ }
+}
+```
+
+- `Hit` clears the query's grant. `Empty`, `Unsupported`, `TransientError`
+  and `PersistentError` store a **one-shot** grant for that query (TTL
+  `Policy::grant_ttl`). The next native search for it is allowed once. After
+  that, the query goes back to TokenSave whether the native search worked or
+  not.
+- Grants match the normalized query (`normalize_query`) and, when one was
+  given, the session id. A grant recorded without a session id matches any
+  session in the same repository.
+- `SearchFallback::retry` allows at most `Policy::max_attempts` attempts, and
+  only for `TransientError`. It never retries while the breaker is open.
+- `Policy::failure_threshold` consecutive transient errors, or a single
+  persistent error, open the breaker. While it is open, native search is
+  allowed for every query. The cooldown starts at 30 s, doubles on each
+  consecutive trip and is capped at 10 min. After the cooldown, the next query
+  probes TokenSave (`PreferTokensave { probing: true }`). Any answer from the
+  provider closes the breaker; another error reopens it.
+- `SearchFallback::snapshot` returns the breaker, the active grants and the
+  recent `Granted`/`FallbackUsed`/`CooldownFallback`/`Tripped`/`Recovered`
+  events for diagnostics. Decisions are also logged under the
+  `search_fallback` `debug_log` subsystem.
 
 ## Host contract
 
