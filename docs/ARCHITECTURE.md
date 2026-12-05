@@ -67,6 +67,7 @@ modules. They were cut as follows:
 | Resources | `cpu`, `memory`, `hardware`, `global_benchmark`, `memstats`, `runtime_telemetry`, `servers` |
 | Diagnostics and profiling | `diagnostics` (compiler diagnostics drivers), `diagnose`, `profile` (recorder, storage, reports), `debug_log` |
 | Interchange (experimental) | `graphify`, `scip`, `okf`, `grep_annotate`, `dotnet` |
+| Agent integration policy | `search_fallback` (scoped native-search fallback, retry and cooldown) |
 | Host identity | `host` |
 
 The CLI keeps `mcp`, `agents`, `hooks`, `accounting`, `cloud`, `global_db`,
