@@ -730,6 +730,7 @@ fn lang_from_path(path: &str) -> &'static str {
         "zig" => "zig",
         "proto" => "proto",
         "vhd" | "vhdl" => "vhdl",
+        "abap" => "abap",
         "v" | "vh" | "sv" | "svh" => "systemverilog",
         "md" | "markdown" => "markdown",
         _ => "unknown",

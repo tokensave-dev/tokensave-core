@@ -86,6 +86,13 @@ static LANGUAGES: LazyLock<HashMap<&'static str, Language>> = LazyLock::new(|| {
     map.insert("css", tree_sitter_css::LANGUAGE.into());
     #[cfg(feature = "lang-vhdl")]
     map.insert("vhdl", tree_sitter_vhdl::LANGUAGE.into());
+    // The ABAP crate validates the grammar it links; a grammar that fails
+    // validation is left out instead of panicking, and ABAP files then
+    // report an extraction error.
+    #[cfg(feature = "lang-abap")]
+    if let Ok(abap) = tree_sitter_abap_sqry::try_language() {
+        map.insert("abap", abap);
+    }
 
     map
 });
@@ -96,10 +103,12 @@ static LANGUAGES: LazyLock<HashMap<&'static str, Language>> = LazyLock::new(|| {
 ///
 /// Panics if `key` is not recognised.
 pub fn language(key: &str) -> Language {
-    LANGUAGES
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| panic!("ts_provider: unknown language key '{key}'"))
+    try_language(key).unwrap_or_else(|| panic!("ts_provider: unknown language key '{key}'"))
+}
+
+/// Returns the grammar for `key`, or `None` when it is not registered.
+pub fn try_language(key: &str) -> Option<Language> {
+    LANGUAGES.get(key).cloned()
 }
 
 /// Returns the grammar for a source file, chosen by its extension, or `None`
@@ -150,6 +159,7 @@ pub fn language_for_path(path: &str) -> Option<Language> {
         "clj" | "cljs" | "cljc" => "clojure",
         "gd" => "gdscript",
         "as" => "actionscript",
+        "abap" => "abap",
         _ => return None,
     };
     LANGUAGES.get(key).cloned()
@@ -208,6 +218,11 @@ mod tests {
         );
         #[cfg(feature = "lang-css")]
         assert!(super::LANGUAGES.get("css").is_some(), "css grammar missing");
+        #[cfg(feature = "lang-abap")]
+        assert!(
+            super::LANGUAGES.get("abap").is_some(),
+            "abap grammar missing"
+        );
         let missing: Vec<&str> = keys
             .iter()
             .copied()

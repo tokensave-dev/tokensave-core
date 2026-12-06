@@ -395,6 +395,7 @@ fn is_code_extension(ext: &str) -> bool {
             | "v"
             | "vhd"
             | "vhdl"
+            | "abap"
             | "sage"
             | "sagews"
     )

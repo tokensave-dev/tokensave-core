@@ -50,6 +50,8 @@ mod ruby_template_extractor;
 mod vbnet_extractor;
 
 // Full
+#[cfg(feature = "lang-abap")]
+mod abap_extractor;
 #[cfg(feature = "lang-actionscript")]
 mod actionscript_extractor;
 #[cfg(feature = "lang-batch")]
@@ -172,6 +174,8 @@ pub use ruby_template_extractor::RubyTemplateExtractor;
 pub use vbnet_extractor::VbNetExtractor;
 
 // Full
+#[cfg(feature = "lang-abap")]
+pub use abap_extractor::AbapExtractor;
 #[cfg(feature = "lang-actionscript")]
 pub use actionscript_extractor::ActionScriptExtractor;
 #[cfg(feature = "lang-batch")]
@@ -366,6 +370,8 @@ impl LanguageRegistry {
         extractors.push(Box::new(SystemVerilogExtractor));
         #[cfg(feature = "lang-vhdl")]
         extractors.push(Box::new(VhdlExtractor));
+        #[cfg(feature = "lang-abap")]
+        extractors.push(Box::new(AbapExtractor));
         #[cfg(feature = "lang-cuda")]
         extractors.push(Box::new(CudaExtractor));
         #[cfg(feature = "lang-metal")]

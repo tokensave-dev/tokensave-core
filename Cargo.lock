@@ -2272,6 +2272,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqry-tree-sitter-support"
+version = "33.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60ad8aa40902dfc8feff4296b47e576ff7f1aa4bc483c17dec6f4d3df8100935"
+dependencies = [
+ "thiserror 2.0.18",
+ "tree-sitter",
+]
+
+[[package]]
 name = "streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2419,6 +2429,7 @@ dependencies = [
  "toml",
  "tracing",
  "tree-sitter",
+ "tree-sitter-abap-sqry",
  "tree-sitter-css",
  "tree-sitter-hcl",
  "tree-sitter-hlsl",
@@ -2616,6 +2627,17 @@ dependencies = [
  "serde_json",
  "streaming-iterator",
  "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-abap-sqry"
+version = "33.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77163f8cc45f6848de880e0f89a425a4531233c8cba64c8561b53ee012498cfe"
+dependencies = [
+ "cc",
+ "sqry-tree-sitter-support",
+ "tree-sitter",
 ]
 
 [[package]]
