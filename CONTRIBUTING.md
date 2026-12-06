@@ -3,10 +3,12 @@
 TokenSave Core owns code extraction, resolution, database and graph queries,
 context, sync, watch scoping and grep annotation. Implement new features and
 bug fixes here by default, with regression tests alongside the engine code.
-Reserve changes in the CLI repository for the CLI, MCP transport, agent
-integrations, hooks, accounting, upgrades, telemetry and packaging. For work
-that crosses this boundary, land the core change and its tests first, then
-update the CLI's dependency or integration and add integration coverage.
+MCP server and agent hook changes belong in
+[tokensave-mcp](https://github.com/tokensave-dev/tokensave-mcp). Reserve
+changes in the CLI repository for the CLI, agent integration installation, git
+hooks, accounting, upgrades, telemetry and packaging. For work that crosses
+these boundaries, land the core change and its tests first, then update
+tokensave-mcp and the CLI with their dependencies and integration coverage.
 
 Keep the public API and host behavior consistent with [docs/API.md](docs/API.md).
 Changes to persisted state must preserve schema and channel compatibility or

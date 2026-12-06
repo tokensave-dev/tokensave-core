@@ -5,8 +5,9 @@ functionality, business logic and their regression tests in this repository.
 When a change crosses the CLI boundary, update its pinned core dependency or
 integration and include the corresponding CLI integration tests.
 
-The CLI, MCP transport, agent integrations, hooks, accounting, upgrades,
-telemetry and packaging belong in the TokenSave CLI repository.
+The MCP server and agent hook decisions belong in tokensave-mcp. The CLI,
+agent integrations, git hooks, accounting, upgrades, telemetry and packaging
+belong in the TokenSave CLI repository.
 
 Preserve the engine API and host contract described in [docs/API.md](docs/API.md).
 Check compatibility with existing indexes when changing storage or persisted
@@ -20,9 +21,8 @@ and tests for CLI elements there, not in this repository. CLI elements are:
 
 - the `tokensave` command line: commands, arguments, user configuration and
   their documentation;
-- the MCP server: transport, tool definitions, handlers and server-side
-  session behavior;
-- agent integrations, their rules and permissions, and git hooks;
+- installing agent integrations, their rules and permissions, and git
+  hooks;
 - token accounting, telemetry, update checks and `tokensave upgrade`;
 - packaging, release workflows, installers and the CLI's distribution
   channels.
@@ -50,6 +50,24 @@ Rules:
   `tokensave-dev` repository. When it is unclear which repository a change
   belongs to, ask the maintainer before implementing it.
 
+## MCP work belongs in tokensave-mcp
+
+[tokensave-mcp](https://github.com/tokensave-dev/tokensave-mcp) holds the MCP
+server (transport, tool definitions, handlers and server-side session
+behavior), the agent hook decisions, the cross-project registry and the
+vulnerability report. The CLI and the native agent plugins consume it as an
+exact crates.io dependency, and it consumes this crate the same way. The
+layering is one-way: this crate, then tokensave-mcp, then its hosts.
+
+- Do not add MCP handlers or hook logic here. Engine logic that tokensave-mcp
+  needs still belongs here: expose it through the public engine API.
+- This crate must not depend on tokensave-mcp.
+- For a change that crosses both boundaries, land and publish the engine
+  change here first, then the tokensave-mcp change, then the CLI update. Open
+  one pull request per repository and link them. Track the change in a
+  tokensave-cli issue, as above. tokensave-mcp's `AGENTS.md` carries the
+  reverse rule.
+
 ## Releases are published to crates.io only
 
 crates.io is the single source of truth for tokensave-core releases.
@@ -60,27 +78,28 @@ crates.io is the single source of truth for tokensave-core releases.
   on GitHub, and do not add workflows that build or upload them. A git tag
   `v<version>` may mark the published commit, but a GitHub release must not
   carry downloadable artifacts.
-- Consumers, including the CLI, depend on the exact crates.io version, never
-  on a GitHub download, git revision or path, except for a temporary
-  `[patch.crates-io]` in an unmerged pull request.
+- Consumers, including tokensave-mcp and the CLI, depend on the exact
+  crates.io version, never on a GitHub download, git revision or path,
+  except for a temporary `[patch.crates-io]` in an unmerged pull request.
 
-## Work on tokensave-cli from its own checkout
+## Work on tokensave-cli and tokensave-mcp from their own checkouts
 
-When a task moves to tokensave-cli and TokenSave is installed, move the agent
-session to a local tokensave-cli checkout before exploring or editing CLI
-code, so TokenSave keeps serving the graph of the code being changed. The MCP
-server, hooks and freshness checks of a session started here cover this
-repository only, so CLI code read from here comes from a stale or missing
-index.
+When a task moves to tokensave-cli or tokensave-mcp and TokenSave is
+installed, move the agent session to a local checkout of that repository
+before exploring or editing its code, so TokenSave keeps serving the graph of
+the code being changed. The MCP server, hooks and freshness checks of a
+session started here cover this repository only, so code read from here comes
+from a stale or missing index.
 
-- Start or switch the session in the tokensave-cli checkout (for example, a
+- Start or switch the session in the other checkout (for example, a
   new agent session opened in that directory, or the agent's own worktree or
-  project-switching feature). Clone the contributor's fork of tokensave-cli
-  if no checkout exists.
+  project-switching feature). Clone the contributor's fork of that
+  repository if no checkout exists.
 - If the checkout has no index yet, initialize it with `tokensave init` there
   before relying on TokenSave tools.
 - If the session cannot move, pass the checkout's absolute path as
   `graph_root` to the TokenSave tools instead, and say that the index of the
   other project is not kept fresh by this session's hooks.
 - Return to this repository for the engine side of a change that crosses the
-  boundary. tokensave-cli's `AGENTS.md` carries the reverse rule.
+  boundary. tokensave-cli's and tokensave-mcp's `AGENTS.md` carry the
+  reverse rule.
