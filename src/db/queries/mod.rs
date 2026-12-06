@@ -370,6 +370,7 @@ pub(crate) fn display_language_for_path(path: &str) -> &'static str {
         "qnt" => "Quint",
         "gd" => "GDScript",
         "vhd" | "vhdl" => "VHDL",
+        "abap" => "ABAP",
         _ => "Other",
     }
 }

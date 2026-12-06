@@ -25,7 +25,7 @@ clap = ["dep:clap"]
 lite = []
 
 medium = ["lang-dart", "lang-pascal", "lang-php", "lang-ruby", "lang-bash", "lang-protobuf", "lang-powershell", "lang-nix", "lang-vbnet"]
-full = ["medium", "lang-actionscript", "lang-lua", "lang-zig", "lang-objc", "lang-perl", "lang-batch", "lang-fortran", "lang-cobol", "lang-msbasic2", "lang-gwbasic", "lang-qbasic", "lang-dockerfile", "lang-glsl", "lang-wgsl", "lang-hlsl", "lang-metal", "lang-cuda", "lang-markdown", "lang-r", "lang-sql", "lang-julia", "lang-haskell", "lang-ocaml", "lang-clojure", "lang-erlang", "lang-elixir", "lang-fsharp", "lang-fstar", "lang-quint", "lang-toml", "lang-terraform", "lang-lean", "lang-gdscript", "lang-xaml", "lang-mcfunction", "lang-systemverilog", "lang-canvas", "lang-html", "lang-css", "lang-vhdl"]
+full = ["medium", "lang-actionscript", "lang-lua", "lang-zig", "lang-objc", "lang-perl", "lang-batch", "lang-fortran", "lang-cobol", "lang-msbasic2", "lang-gwbasic", "lang-qbasic", "lang-dockerfile", "lang-glsl", "lang-wgsl", "lang-hlsl", "lang-metal", "lang-cuda", "lang-markdown", "lang-r", "lang-sql", "lang-julia", "lang-haskell", "lang-ocaml", "lang-clojure", "lang-erlang", "lang-elixir", "lang-fsharp", "lang-fstar", "lang-quint", "lang-toml", "lang-terraform", "lang-lean", "lang-gdscript", "lang-xaml", "lang-mcfunction", "lang-systemverilog", "lang-canvas", "lang-html", "lang-css", "lang-vhdl", "lang-abap"]
 
 # Language features (grammars come from tokensave-large-treesitters unless noted).
 # ActionScript is vendored; Terraform uses the direct tree-sitter-hcl dependency.
@@ -55,6 +55,7 @@ lang-wgsl = []
 lang-hlsl = ["dep:tree-sitter-hlsl"]
 lang-systemverilog = ["dep:tree-sitter-systemverilog"]
 lang-vhdl = ["dep:tree-sitter-vhdl"]
+lang-abap = ["dep:tree-sitter-abap-sqry"]
 lang-metal = []
 lang-cuda = []
 lang-markdown = []
@@ -117,6 +118,8 @@ tree-sitter-hcl = { version = "1.1", optional = true }
 tree-sitter-html = "0.23"
 tree-sitter-css = { version = "0.25", optional = true }
 tree-sitter-vhdl = { version = "1.4", optional = true }
+# SAP ABAP grammar (MIT, mkoval1/tree-sitter-abap packaged by the sqry project).
+tree-sitter-abap-sqry = { version = "=33.0.1", optional = true }
 roxmltree = { version = "0.21", default-features = false, features = ["std", "positions"] }
 sqlparser = { version = "0.62", default-features = false, features = ["std", "visitor"] }
 

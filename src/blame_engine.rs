@@ -749,7 +749,8 @@ pub fn compute_target_fingerprint(
 fn lang_key_is_known(key: &str) -> bool {
     matches!(
         key,
-        "bash"
+        "abap"
+            | "bash"
             | "batch"
             | "c"
             | "c_sharp"
