@@ -100,6 +100,8 @@ impl TokenSave {
     /// is silently dropped.
     pub async fn check_file_staleness(&self, file_paths: &[String]) -> Vec<String> {
         let mut stale = Vec::new();
+        // Built on the first file without a row: most calls never need it.
+        let mut scan = None;
         for path in file_paths {
             // Match the DB's canonical form (forward slashes). Without this,
             // a caller passing `src\foo.py` on Windows misses the row stored
@@ -122,47 +124,68 @@ impl TokenSave {
             // counts as absent: a row for it needs cleanup, and no row is
             // made for it.
             let file_exists = abs_path.exists() && !self.is_below_nested_checkout(&normalized);
-            match self.db.get_file(&normalized).await {
-                Ok(Some(record)) => {
-                    if !file_exists {
-                        // Indexed but deleted — DB needs cleanup.
+            if let Ok(Some(record)) = self.db.get_file(&normalized).await {
+                if !file_exists {
+                    // Indexed but deleted — DB needs cleanup.
+                    stale.push(normalized);
+                } else if let Some((mtime, size)) = crate::sync::file_stat(&abs_path) {
+                    if mtime != record.modified_at || size != record.size {
                         stale.push(normalized);
-                    } else if let Some((mtime, size)) = crate::sync::file_stat(&abs_path) {
-                        if mtime != record.modified_at || size != record.size {
-                            stale.push(normalized);
-                        }
                     }
                 }
-                _ => {
-                    // Not in the DB. If it exists on disk, it's new and needs indexing.
-                    if file_exists {
-                        // A rejected detection has no row by design. Do not
-                        // repeatedly ask targeted refresh to index it again.
-                        if self.config.language_detection.enabled
-                            && crate::project_manifest::resolve_extractor(
-                                &self.registry,
-                                &self.project_root,
-                                &normalized,
-                            )
-                            .is_none()
-                            && !self.artifact_extensions().iter().any(|ext| {
-                                abs_path.extension().and_then(|s| s.to_str()) == Some(ext.as_str())
-                            })
-                            && crate::language_detection::detect_file(
-                                &self.registry,
-                                &abs_path,
-                                self.config.language_detection,
-                            )
-                            .is_none()
-                        {
-                            continue;
-                        }
-                        stale.push(normalized);
-                    }
+            } else if file_exists {
+                // Not in the DB. If a sync would index it, it's new and needs
+                // indexing. A file no sync indexes (outside the scan, excluded,
+                // no extractor, or a rejected detection) has no row by design:
+                // reporting it would make every read of it run a targeted
+                // refresh that cannot help, and tell the agent it is stale.
+                let scan = scan.get_or_insert_with(|| super::indexing::ScanDirPrune::new(self));
+                if self.sync_would_index(scan, &normalized, &abs_path) {
+                    stale.push(normalized);
                 }
             }
         }
         stale
+    }
+
+    /// Whether a sync would give `normalized` (an existing file without a row)
+    /// a row: the scan walk reaches it (hidden and excluded directories,
+    /// nested checkouts), it is not excluded by the project configuration, and an
+    /// extractor, an artifact extension or, when enabled, language detection
+    /// accepts it.
+    fn sync_would_index(
+        &self,
+        scan: &super::indexing::ScanDirPrune,
+        normalized: &str,
+        abs_path: &std::path::Path,
+    ) -> bool {
+        if crate::config::is_excluded(normalized, &self.config) || !scan.reaches_file(normalized) {
+            return false;
+        }
+        if crate::project_manifest::resolve_extractor(
+            &self.registry,
+            &self.project_root,
+            normalized,
+        )
+        .is_some()
+        {
+            return true;
+        }
+        let extension = abs_path.extension().and_then(|s| s.to_str());
+        if self
+            .artifact_extensions()
+            .iter()
+            .any(|ext| extension == Some(ext.as_str()))
+        {
+            return true;
+        }
+        self.config.language_detection.enabled
+            && crate::language_detection::detect_file(
+                &self.registry,
+                abs_path,
+                self.config.language_detection,
+            )
+            .is_some()
     }
 
     /// Returns every file whose on-disk mtime or size differs from its recorded
@@ -389,5 +412,55 @@ impl TokenSave {
             return 0;
         };
         walk.filter_map(std::result::Result::ok).count()
+    }
+}
+
+#[cfg(test)]
+mod unindexable_file_tests {
+    use crate::tokensave::TokenSave;
+
+    /// #1316: a file no sync indexes is never reported as stale, so reading
+    /// it neither runs a targeted refresh nor tells the agent to re-read it.
+    #[tokio::test]
+    async fn files_a_sync_would_not_index_are_not_stale() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("create fixture");
+        };
+        let root = tmp.path();
+        assert!(std::fs::create_dir_all(root.join("src")).is_ok());
+        assert!(std::fs::write(root.join("src").join("lib.rs"), "pub fn kept() {}\n").is_ok());
+        let Ok(cg) = TokenSave::init(root).await else {
+            panic!("initialize fixture");
+        };
+        assert!(cg.sync().await.is_ok());
+
+        assert!(std::fs::create_dir_all(root.join("target").join("gen")).is_ok());
+        assert!(std::fs::create_dir_all(root.join(".github").join("workflows")).is_ok());
+        let unindexable = [
+            ".github/workflows/release.yml",
+            "notes.unknownext",
+            "target/gen/out.rs",
+        ];
+        for path in unindexable {
+            assert!(std::fs::write(root.join(path), "pub fn generated() {}\n").is_ok());
+        }
+        assert!(std::fs::write(root.join("src").join("new.rs"), "pub fn added() {}\n").is_ok());
+
+        let mut paths: Vec<String> = unindexable.iter().map(ToString::to_string).collect();
+        paths.push("src/new.rs".to_string());
+        assert_eq!(
+            cg.check_file_staleness(&paths).await,
+            vec!["src/new.rs".to_string()],
+            "only the new, indexable file is stale"
+        );
+
+        // A targeted refresh therefore never adds an excluded file.
+        assert!(cg.sync_if_stale(&paths).await.is_ok());
+        let Ok(files) = cg.get_all_files().await else {
+            panic!("list indexed files");
+        };
+        let indexed: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert!(indexed.contains(&"src/new.rs"), "{indexed:?}");
+        assert!(!indexed.contains(&"target/gen/out.rs"), "{indexed:?}");
     }
 }
