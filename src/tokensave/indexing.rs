@@ -523,6 +523,33 @@ impl ScanDirPrune {
     }
 }
 
+impl ScanDirPrune {
+    /// Whether the scan walk reaches the file at `rel` (relative to the
+    /// root, `/`-separated): every ancestor directory is kept by
+    /// [`Self::keeps`], and a hidden file name is admitted the same way the
+    /// walk admits it. Gitignore rules are not evaluated here.
+    pub(super) fn reaches_file(&self, rel: &str) -> bool {
+        let mut end = 0;
+        let mut dirs = rel.split('/').collect::<Vec<_>>();
+        let Some(name) = dirs.pop() else {
+            return false;
+        };
+        for (depth, dir) in dirs.iter().enumerate() {
+            end += dir.len() + usize::from(end > 0);
+            if !self.keeps(&self.root.join(&rel[..end]), depth + 1, false) {
+                return false;
+            }
+        }
+        if !name.starts_with('.') || crate::config::is_dependency_lockfile(&self.root.join(rel)) {
+            return true;
+        }
+        is_included(rel, &self.config)
+            || self.manifest.as_deref().is_some_and(|manifest| {
+                manifest.matches_local_file(rel) || manifest.local_dir_may_contain(rel)
+            })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Indexing
 // ---------------------------------------------------------------------------
@@ -1067,7 +1094,9 @@ impl TokenSave {
             return Ok(true);
         };
 
-        let result = self.sync_single_files(&stale_files).await;
+        // Only the files that need work: a fresh path or one no sync
+        // indexes (an excluded or unsupported file) must not get a row.
+        let result = self.sync_single_files(&still_stale_before).await;
         drop(lock);
 
         match result {
@@ -1365,7 +1394,9 @@ impl TokenSave {
             }
         };
 
-        let _ = self.sync_single_files(&stale_files).await;
+        // Only the files that need work: a fresh path or one no sync
+        // indexes (an excluded or unsupported file) must not get a row.
+        let _ = self.sync_single_files(&still_stale_before).await;
         drop(lock);
         Ok(RefreshOutcome::Refreshed)
     }
