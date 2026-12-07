@@ -3,7 +3,7 @@ name = "tokensave-core"
 # Versioned independently of the `tokensave` CLI. The version stamped into
 # persisted index state is `host::version()`, which defaults to
 # `host::DEFAULT_HOST_VERSION`, not to this version.
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 rust-version = "1.95.0"
 description = "Code intelligence engine behind TokenSave: tree-sitter extraction, reference resolution, a libSQL code graph, graph queries and context assembly"
