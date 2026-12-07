@@ -18,3 +18,15 @@ pub(crate) const SYNC_LOCK_WAIT_POLL: Duration = Duration::from_millis(50);
 /// Attempts to create the lockfile when a peer removes it between our failed
 /// create and the PID read. Each such race means the lock was just released.
 pub(crate) const SYNC_LOCK_RELEASE_RACE_ATTEMPTS: usize = 3;
+
+/// Printed when an open finds the dirty sentinel, holds the sync lock and so
+/// checks the database for an interrupted operation.
+pub(crate) const INTERRUPTED_CHECK_MESSAGE: &str =
+    "[tokensave] previous operation was interrupted — checking database integrity…";
+
+/// Printed when an open finds the dirty sentinel but another tokensave
+/// process owns the sync lock: the sentinel marks that process's work in
+/// progress, and no check runs (tokensave-dev/tokensave-cli#1385).
+pub(crate) const INTERRUPTED_CHECK_SKIPPED_MESSAGE: &str =
+    "[tokensave] another tokensave process is building or syncing this index — not checking it \
+     for an interrupted operation";
