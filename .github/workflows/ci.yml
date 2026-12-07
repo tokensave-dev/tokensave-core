@@ -32,23 +32,23 @@ jobs:
       contents: read
       pull-requests: read # paths-filter lists PR files through the API
     outputs:
-      fmt: ${{ steps.version.outputs.version_only != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.fmt == 'true') }}
-      check: ${{ steps.version.outputs.version_only != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.check == 'true') }}
-      clippy: ${{ steps.version.outputs.version_only != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.clippy == 'true') }}
-      test: ${{ steps.version.outputs.version_only != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.test == 'true') }}
+      fmt: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.fmt == 'true') }}
+      check: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.check == 'true') }}
+      clippy: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.clippy == 'true') }}
+      test: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.test == 'true') }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      # A release PR changes only the crate's own version in Cargo.toml and
-      # Cargo.lock. Its code was already tested when the changes it ships
-      # were merged, so every gated job is skipped for it. Any other change,
-      # including a dependency bump, goes through the filters below.
-      - id: version
+      # A change that touches no code (documentation, or a release PR that
+      # bumps only the crate version) skips every gated job: the code it
+      # ships was already tested when it merged. See the script for the
+      # exact rules. Any other change goes through the filters below.
+      - id: noncode
         if: github.event_name != 'workflow_dispatch'
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: bash .github/scripts/version-only.sh "$BASE" HEAD >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/non-code-only.sh "$BASE" HEAD >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         if: github.event_name != 'workflow_dispatch'
