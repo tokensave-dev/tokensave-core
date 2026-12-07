@@ -4,6 +4,7 @@ pub mod c_api_macro;
 mod c_extractor;
 mod cpp_extractor;
 mod csharp_extractor;
+mod csharp_overloads;
 mod go_extractor;
 mod java_extractor;
 mod kotlin_extractor;

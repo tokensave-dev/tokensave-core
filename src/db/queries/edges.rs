@@ -33,10 +33,18 @@ fn non_code_extension_exclusion_sql() -> String {
 // ---------------------------------------------------------------------------
 
 impl Database {
-    /// Link later Ruby declarations to a stable representative of the same constant.
-    /// Keep declaration nodes separate so their source locations and members survive.
-    /// Recomputing the full relation after each Ruby change also repairs links after deletions and moves.
+    /// Rebuilds every `reopens` edge: Ruby reopenings and C# `partial`
+    /// types. Kept under its old name for existing callers.
     pub async fn rebuild_ruby_reopenings(&self) -> Result<()> {
+        self.rebuild_reopenings().await
+    }
+
+    /// Link later declarations of one type to a stable representative: Ruby
+    /// classes and modules reopened anywhere, and the parts of a C# `partial`
+    /// class, struct, interface or record (#1310).
+    /// Keep declaration nodes separate so their source locations and members survive.
+    /// Recomputing the full relation after each Ruby or C# change also repairs links after deletions and moves.
+    pub async fn rebuild_reopenings(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
         self.conn()
@@ -75,6 +83,39 @@ impl Database {
                          )
                          WINDOW declaration AS (
                              PARTITION BY kind, constant_name
+                             ORDER BY file_path, start_line, start_column, id
+                         )
+                     )
+                     WHERE declaration_number > 1",
+                    (),
+                )
+                .await?;
+            // C# `partial` types (#1310). Every part carries the `partial`
+            // modifier in its declaration header (the stored signature), and
+            // the parts share a namespace-qualified name; the file prefix of
+            // `qualified_name` differs per part and is stripped. Parts of a
+            // generic type match by name only, as C# requires the same
+            // type-parameter names on every part.
+            self.conn()
+                .execute(
+                    "INSERT INTO edges (source, target, kind, line)
+                     SELECT id, canonical_id, 'reopens', start_line
+                     FROM (
+                         SELECT id, start_line,
+                                FIRST_VALUE(id) OVER declaration AS canonical_id,
+                                ROW_NUMBER() OVER declaration AS declaration_number
+                         FROM (
+                             SELECT id, kind, file_path, start_line, start_column,
+                                    substr(qualified_name, length(file_path) + 3) AS type_name
+                             FROM nodes
+                             WHERE kind IN ('class', 'struct', 'interface', 'record')
+                               AND LOWER(file_path) LIKE '%.cs'
+                               AND substr(qualified_name, 1, length(file_path) + 2) = file_path || '::'
+                               AND (' ' || replace(replace(replace(signature, char(10), ' '), char(13), ' '), char(9), ' ') || ' ')
+                                   LIKE '% partial %'
+                         )
+                         WINDOW declaration AS (
+                             PARTITION BY kind, type_name
                              ORDER BY file_path, start_line, start_column, id
                          )
                      )
