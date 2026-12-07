@@ -3553,6 +3553,13 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
         {
             matches!(target_kind, NodeKind::Namespace)
         }
+        // A Rust `impl` block adds to a struct, enum or union it names
+        // (tokensave-cli#1234). Any other target, such as a same-named
+        // function or trait, would attach the block's methods to it.
+        EdgeKind::Reopens if lang_from_path(&uref.file_path) == "rust" => matches!(
+            target_kind,
+            NodeKind::Struct | NodeKind::Enum | NodeKind::Union
+        ),
         EdgeKind::Implements | EdgeKind::Extends | EdgeKind::DerivesMacro => {
             matches!(
                 target_kind,
