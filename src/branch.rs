@@ -19,6 +19,26 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len())
 }
 
+/// Copies the database file `from` to `to` through the handle this process
+/// keeps on it: `fs::copy` would open and close its own descriptor, and the
+/// close would drop the POSIX locks of this process's open connections to
+/// `from` (#1372).
+fn copy_db_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let copied = crate::db::held_file::with_file(from, |source| {
+        source.seek(SeekFrom::Start(0))?;
+        let mut target = std::fs::File::create(to)?;
+        std::io::copy(source, &mut target)?;
+        target.flush()
+    })?;
+    copied.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} does not exist", from.display()),
+        )
+    })
+}
+
 /// Snapshots `parent_db` into `new_db_path` via `VACUUM INTO`, which writes a
 /// consistent copy under the connection's read snapshot even while another
 /// connection is committing. Fails if the parent is not a readable `SQLite`
@@ -103,7 +123,7 @@ pub async fn copy_branch_db(parent_db: &Path, new_db_path: &Path) -> crate::erro
             }
         }
     }
-    std::fs::copy(parent_db, new_db_path)?;
+    copy_db_file(parent_db, new_db_path)?;
     if file_len(&parent_wal) > 0 {
         std::fs::copy(&parent_wal, wal_sidecar(new_db_path))?;
     }

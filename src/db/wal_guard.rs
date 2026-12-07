@@ -73,18 +73,22 @@ pub(crate) fn check(db_path: &Path) -> Result<(), WalSidecarError> {
         return Ok(());
     };
 
-    let Some(mut db) = open_existing(db_path)? else {
+    // Read through a handle this process never closes: closing a descriptor
+    // of the database would drop the POSIX locks of every open `SQLite`
+    // connection to it in this process (#1372).
+    let db_header = super::held_file::with_file(db_path, |db| {
+        if db.metadata()?.len() == 0 {
+            return Ok(None);
+        }
+        db.seek(SeekFrom::Start(0))?;
+        let mut header = [0_u8; DB_HEADER_LEN];
+        Ok(Some(read_prefix(db, &mut header)?.then_some(header)))
+    })?;
+    // A missing or empty database: `SQLite` deletes its WAL on open.
+    let Some(Some(db_header)) = db_header else {
         return Ok(());
     };
-    if db.metadata()?.len() == 0 {
-        return Ok(());
-    }
-    let mut db_header = [0_u8; DB_HEADER_LEN];
-    let db_page_size = if read_prefix(&mut db, &mut db_header)? {
-        db_header_page_size(&db_header)
-    } else {
-        None
-    };
+    let db_page_size = db_header.as_ref().and_then(|h| db_header_page_size(h));
     match db_page_size {
         None => {
             return Err(mismatch(
@@ -160,7 +164,9 @@ fn mismatch(db_path: &Path, wal_path: &Path, detail: &str) -> WalSidecarError {
     ))
 }
 
-/// Opens `path` for reading, or returns `None` if it does not exist.
+/// Opens `path` for reading, or returns `None` if it does not exist. Only
+/// for the `-wal` sidecar, which `SQLite` never locks; the database itself is
+/// read through [`super::held_file`].
 fn open_existing(path: &Path) -> std::io::Result<Option<File>> {
     match File::open(path) {
         Ok(file) => Ok(Some(file)),
