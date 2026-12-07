@@ -156,3 +156,37 @@ async fn an_edited_impl_is_relinked() {
         reopens(&ts).await
     );
 }
+
+#[tokio::test]
+async fn renaming_a_struct_plans_its_impl_headers_as_graph_sites() {
+    let (_dir, ts) = init_temp_repo(&[
+        ("src/lib.rs", LIB),
+        ("src/a.rs", A),
+        ("src/b.rs", B),
+        (
+            "src/c.rs",
+            "use crate::b::Item;\nimpl Item {\n    pub fn c(&self) {}\n}\n",
+        ),
+    ])
+    .await;
+    let target = ts
+        .get_all_nodes()
+        .await
+        .expect("nodes")
+        .into_iter()
+        .find(|n| n.kind == tokensave_core::types::NodeKind::Struct && n.file_path == "src/b.rs")
+        .expect("b's Item");
+
+    let plan = ts
+        .plan_rename(target, Some("Entry"), None)
+        .await
+        .expect("plan");
+
+    let reopens: Vec<(String, u32)> = plan
+        .sites
+        .iter()
+        .filter(|site| site.kind == "reopens")
+        .map(|site| (site.file.clone(), site.line))
+        .collect();
+    assert_eq!(reopens, [("src/c.rs".to_string(), 2)], "{:#?}", plan.sites);
+}
