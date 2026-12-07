@@ -102,6 +102,7 @@ impl TokenSave {
         let mut stale = Vec::new();
         // Built on the first file without a row: most calls never need it.
         let mut scan = None;
+        let mut gitignore_cache = super::WatchIgnore::default();
         for path in file_paths {
             // Match the DB's canonical form (forward slashes). Without this,
             // a caller passing `src\foo.py` on Windows misses the row stored
@@ -140,7 +141,7 @@ impl TokenSave {
                 // reporting it would make every read of it run a targeted
                 // refresh that cannot help, and tell the agent it is stale.
                 let scan = scan.get_or_insert_with(|| super::indexing::ScanDirPrune::new(self));
-                if self.sync_would_index(scan, &normalized, &abs_path) {
+                if self.sync_would_index(scan, &mut gitignore_cache, &normalized, &abs_path) {
                     stale.push(normalized);
                 }
             }
@@ -150,16 +151,20 @@ impl TokenSave {
 
     /// Whether a sync would give `normalized` (an existing file without a row)
     /// a row: the scan walk reaches it (hidden and excluded directories,
-    /// nested checkouts), it is not excluded by the project configuration, and an
-    /// extractor, an artifact extension or, when enabled, language detection
-    /// accepts it.
+    /// nested checkouts, and ignore files such as `.gitignore`), it is not
+    /// excluded by the project configuration, and an extractor, an artifact
+    /// extension or, when enabled, language detection accepts it.
     fn sync_would_index(
         &self,
         scan: &super::indexing::ScanDirPrune,
+        gitignore_cache: &mut super::WatchIgnore,
         normalized: &str,
         abs_path: &std::path::Path,
     ) -> bool {
-        if crate::config::is_excluded(normalized, &self.config) || !scan.reaches_file(normalized) {
+        if crate::config::is_excluded(normalized, &self.config)
+            || !scan.reaches_file(normalized)
+            || !self.gitignore_admits_file(normalized, abs_path, gitignore_cache)
+        {
             return false;
         }
         if crate::project_manifest::resolve_extractor(
@@ -462,5 +467,51 @@ mod unindexable_file_tests {
         let indexed: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
         assert!(indexed.contains(&"src/new.rs"), "{indexed:?}");
         assert!(!indexed.contains(&"target/gen/out.rs"), "{indexed:?}");
+    }
+
+    /// #1316 follow-up: a source file ignored only by `.gitignore` (a file
+    /// rule, a directory rule, or a nested `.gitignore`) is not stale either.
+    #[tokio::test]
+    async fn gitignored_files_are_not_stale() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("create fixture");
+        };
+        let root = tmp.path();
+        assert!(std::fs::create_dir_all(root.join("src").join("vendored")).is_ok());
+        assert!(std::fs::create_dir_all(root.join("gen")).is_ok());
+        assert!(std::fs::write(root.join("src").join("lib.rs"), "pub fn kept() {}\n").is_ok());
+        assert!(std::fs::write(root.join(".gitignore"), "/gen/\nscratch.rs\n").is_ok());
+        assert!(std::fs::write(
+            root.join("src").join("vendored").join(".gitignore"),
+            "*.rs\n"
+        )
+        .is_ok());
+        let Ok(cg) = TokenSave::init(root).await else {
+            panic!("initialize fixture");
+        };
+        assert!(cg.sync().await.is_ok());
+
+        let ignored = ["gen/out.rs", "src/scratch.rs", "src/vendored/dep.rs"];
+        for path in ignored {
+            assert!(std::fs::write(root.join(path), "pub fn ignored() {}\n").is_ok());
+        }
+        assert!(std::fs::write(root.join("src").join("new.rs"), "pub fn added() {}\n").is_ok());
+
+        let mut paths: Vec<String> = ignored.iter().map(ToString::to_string).collect();
+        paths.push("src/new.rs".to_string());
+        assert_eq!(
+            cg.check_file_staleness(&paths).await,
+            vec!["src/new.rs".to_string()],
+            "a gitignored file is not stale"
+        );
+        // The full scan agrees: none of them is indexed by a sync.
+        assert!(cg.sync().await.is_ok());
+        let Ok(files) = cg.get_all_files().await else {
+            panic!("list indexed files");
+        };
+        let indexed: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        for path in ignored {
+            assert!(!indexed.contains(&path), "{path} indexed: {indexed:?}");
+        }
     }
 }
