@@ -44,6 +44,8 @@ impl Database {
     /// class, struct, interface or record (#1310).
     /// Keep declaration nodes separate so their source locations and members survive.
     /// Recomputing the full relation after each Ruby or C# change also repairs links after deletions and moves.
+    /// Rust `impl` blocks also link to their type with `reopens` edges, but the
+    /// extractor records those as references, so they are kept here.
     pub async fn rebuild_reopenings(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
@@ -58,7 +60,11 @@ impl Database {
         // Ruby extraction currently writes file::file::name; the single-prefix branch accepts older or alternate rows, and ltrim removes the absolute :: marker from names such as class ::Entry.
         let result = async {
             self.conn()
-                .execute("DELETE FROM edges WHERE kind = 'reopens'", ())
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'reopens'
+                       AND source NOT IN (SELECT id FROM nodes WHERE kind = 'impl')",
+                    (),
+                )
                 .await?;
             self.conn()
                 .execute(

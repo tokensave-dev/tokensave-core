@@ -126,6 +126,7 @@ impl RustExtractor {
         // Walk the AST.
         let root = tree.root_node();
         Self::visit_children(&mut state, root);
+        qualify_impl_self_types(&mut state);
 
         state.node_stack.pop();
 
@@ -610,6 +611,20 @@ impl RustExtractor {
                 from_node_id: id.clone(),
                 reference_name: trait_n.clone(),
                 reference_kind: EdgeKind::Implements,
+                line: start_line,
+                column: start_column,
+                file_path: state.file_path.clone(),
+            });
+        }
+
+        // Link the impl block to the type it adds to, so a struct, enum or
+        // union reaches its methods through the resolver's import-aware
+        // lookup rather than by name alone (tokensave-cli#1234).
+        if let Some(self_type) = impl_self_type_name(&type_name) {
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: id.clone(),
+                reference_name: self_type.to_string(),
+                reference_kind: EdgeKind::Reopens,
                 line: start_line,
                 column: start_column,
                 file_path: state.file_path.clone(),
@@ -1907,5 +1922,184 @@ impl crate::extraction::LanguageExtractor for RustExtractor {
 
     fn extract(&self, file_path: &str, source: &str) -> ExtractionResult {
         RustExtractor::extract(file_path, source)
+    }
+}
+
+/// The path of the type an `impl` block adds to, without generic arguments
+/// or a reference: `Store<T>` and `&'a Store` give `Store`, `a::Store`
+/// stays `a::Store`. `None` for self types that name no declared type,
+/// such as tuples, slices, arrays, pointers, function types and `dyn` or
+/// `impl` trait objects.
+fn impl_self_type_name(type_text: &str) -> Option<&str> {
+    let mut text = type_text.trim();
+    if let Some(rest) = text.strip_prefix('&') {
+        text = rest.trim_start();
+        if text.starts_with('\'') {
+            text = text.split_once(char::is_whitespace)?.1.trim_start();
+        }
+        text = text.strip_prefix("mut ").unwrap_or(text).trim_start();
+    }
+    let path = text.split('<').next()?.trim_end();
+    let is_path = !path.is_empty()
+        && path.split("::").all(|segment| {
+            segment
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+                && segment.chars().all(|c| c.is_alphanumeric() || c == '_')
+        });
+    // A segment check alone would accept these keywords as type names.
+    let keyword = matches!(path, "dyn" | "impl" | "fn" | "unsafe" | "extern");
+    (is_path && !keyword).then_some(path)
+}
+
+/// Qualifies the bare self type of each `impl` block with the file's `use`
+/// declaration that imports it, so `use crate::b::Item; impl Item {}` links
+/// to `b`'s `Item` even when another module declares an `Item` too. The
+/// resolver matches names only, and two same-named structs would tie.
+fn qualify_impl_self_types(state: &mut ExtractionState) {
+    let imports: Vec<(String, String)> = state
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Use)
+        .flat_map(|node| use_bindings(&node.name))
+        .collect();
+    if imports.is_empty() {
+        return;
+    }
+    for uref in &mut state.unresolved_refs {
+        if uref.reference_kind != EdgeKind::Reopens || uref.reference_name.contains("::") {
+            continue;
+        }
+        if let Some((_, path)) = imports
+            .iter()
+            .find(|(name, _)| *name == uref.reference_name)
+        {
+            uref.reference_name.clone_from(path);
+        }
+    }
+}
+
+/// The names a `use` tree binds, each with the path it stands for:
+/// `a::b::C` binds `C`, `a::{B, c::D as E}` binds `B` and `E`. Glob
+/// imports and `self` bind no single name and are skipped.
+fn use_bindings(tree: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    collect_use_bindings("", tree.trim(), &mut out);
+    out
+}
+
+fn collect_use_bindings(prefix: &str, tree: &str, out: &mut Vec<(String, String)>) {
+    let tree = tree.trim();
+    if let Some(open) = tree.find('{') {
+        let Some(inner) = tree[open + 1..].strip_suffix('}') else {
+            return;
+        };
+        let head = join_use_path(prefix, tree[..open].trim_end_matches("::"));
+        for item in split_top_level(inner) {
+            collect_use_bindings(&head, item, out);
+        }
+        return;
+    }
+    let (path, alias) = match tree.split_once(" as ") {
+        Some((path, alias)) => (path.trim(), Some(alias.trim())),
+        None => (tree, None),
+    };
+    let full = join_use_path(prefix, path);
+    let Some(last) = full.rsplit("::").next() else {
+        return;
+    };
+    if last == "*" || last == "self" || last.is_empty() {
+        return;
+    }
+    let name = alias.unwrap_or(last);
+    if name != "_" {
+        out.push((name.to_string(), full.clone()));
+    }
+}
+
+fn join_use_path(prefix: &str, path: &str) -> String {
+    match (prefix.is_empty(), path.is_empty()) {
+        (true, _) => path.to_string(),
+        (false, true) => prefix.to_string(),
+        (false, false) => format!("{prefix}::{path}"),
+    }
+}
+
+/// Splits a `use` group's items on the commas outside nested braces.
+fn split_top_level(inner: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (index, c) in inner.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&inner[start..]);
+    items
+        .into_iter()
+        .filter(|item| !item.trim().is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod impl_link_tests {
+    use super::{impl_self_type_name, use_bindings};
+
+    #[test]
+    fn self_type_names_drop_generics_and_references() {
+        assert_eq!(impl_self_type_name("Store"), Some("Store"));
+        assert_eq!(impl_self_type_name("Store<T>"), Some("Store"));
+        assert_eq!(impl_self_type_name("a::Store<'a, T>"), Some("a::Store"));
+        assert_eq!(impl_self_type_name("&'a Store"), Some("Store"));
+        assert_eq!(impl_self_type_name("&mut Store"), Some("Store"));
+    }
+
+    #[test]
+    fn self_types_that_name_no_declared_type_are_skipped() {
+        for text in [
+            "(u8, u8)",
+            "[u8]",
+            "[u8; 4]",
+            "*const u8",
+            "fn(u8)",
+            "dyn Any",
+            "dyn",
+        ] {
+            assert_eq!(impl_self_type_name(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn use_trees_bind_names_to_paths() {
+        let bind = |tree: &str| use_bindings(tree);
+        assert_eq!(
+            bind("crate::b::Item"),
+            [("Item".into(), "crate::b::Item".into())]
+        );
+        assert_eq!(
+            bind("crate::b::{Item, c::Mode as M, self, *}"),
+            [
+                ("Item".to_string(), "crate::b::Item".to_string()),
+                ("M".to_string(), "crate::b::c::Mode".to_string()),
+            ]
+        );
+        assert_eq!(
+            bind("crate::{a::{X, Y}, b::Z}"),
+            [
+                ("X".to_string(), "crate::a::X".to_string()),
+                ("Y".to_string(), "crate::a::Y".to_string()),
+                ("Z".to_string(), "crate::b::Z".to_string()),
+            ]
+        );
+        assert_eq!(bind("std::io::*"), []);
+        assert_eq!(bind("crate::b::Item as _"), []);
     }
 }
