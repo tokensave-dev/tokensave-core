@@ -375,11 +375,6 @@ impl TokenSave {
         // Check integrity and rebuild if necessary.
         let database = dirty_database_name(&tokensave_dir, &db_path);
         let crashed = has_dirty_sentinel(project_root, &database);
-        if crashed {
-            eprintln!(
-                "[tokensave] previous operation was interrupted — checking database integrity…"
-            );
-        }
 
         // Corruption must preserve the database, including user-authored state.
         let open_result = Database::open(&db_path).await;
@@ -454,6 +449,12 @@ impl TokenSave {
         // and acquiring the lock. Recheck while holding exclusive ownership.
         let recover_interrupted =
             recovery_lock.is_some() && has_dirty_sentinel(project_root, &database);
+        // A live sync or index build also leaves the sentinel: it is that
+        // process's work in progress, not an interruption, and nothing is
+        // checked here (tokensave-dev/tokensave-cli#1385).
+        if let Some(message) = interrupted_check_message(crashed, recover_interrupted) {
+            eprintln!("{message}");
+        }
         if (recover_interrupted || migrated)
             && serving_branch.is_some()
             && serving_branch != active_branch
@@ -718,6 +719,36 @@ impl TokenSave {
         get_tokensave_dir(project_root)
             .join("tokensave.db")
             .exists()
+    }
+}
+
+/// What an open says about a dirty sentinel. `crashed` is whether the
+/// sentinel was found; `recovering` whether this process took the sync lock
+/// and still sees it, so it checks the database. Without the lock, the
+/// sentinel belongs to a live sync and only a short note is printed.
+fn interrupted_check_message(crashed: bool, recovering: bool) -> Option<&'static str> {
+    match (crashed, recovering) {
+        (true, true) => Some(constants::INTERRUPTED_CHECK_MESSAGE),
+        (true, false) => Some(constants::INTERRUPTED_CHECK_SKIPPED_MESSAGE),
+        (false, _) => None,
+    }
+}
+
+#[cfg(test)]
+mod interrupted_check_message_tests {
+    use super::{constants, interrupted_check_message};
+
+    #[test]
+    fn a_live_sync_is_not_reported_as_an_interruption() {
+        assert_eq!(interrupted_check_message(false, false), None);
+        assert_eq!(
+            interrupted_check_message(true, true),
+            Some(constants::INTERRUPTED_CHECK_MESSAGE)
+        );
+        assert_eq!(
+            interrupted_check_message(true, false),
+            Some(constants::INTERRUPTED_CHECK_SKIPPED_MESSAGE)
+        );
     }
 }
 
