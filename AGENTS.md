@@ -50,6 +50,20 @@ Rules:
   `tokensave-dev` repository. When it is unclear which repository a change
   belongs to, ask the maintainer before implementing it.
 
+## User documentation lives in tokensave-cli
+
+The user guide for the behavior of the engine (indexing and sync, supported
+languages, multi-branch indexes, OKF, configuration it reads) is `docs/guide/`
+in tokensave-cli, published as the [CLI wiki](https://github.com/tokensave-dev/tokensave-cli/wiki). This repository keeps only
+API and developer documentation: `README.md`, rustdoc and `docs/`.
+
+- Do not add user guide pages or a wiki here.
+- When a change here adds, removes or changes user-visible behavior, open a
+  pull request in tokensave-cli that updates the affected `docs/guide/`
+  pages, usually the one that updates the exact `tokensave-core` version. Link
+  the two pull requests, and describe the user-visible change in this
+  repository's pull request description so the CLI update can document it.
+
 ## MCP work belongs in tokensave-mcp
 
 [tokensave-mcp](https://github.com/tokensave-dev/tokensave-mcp) holds the MCP

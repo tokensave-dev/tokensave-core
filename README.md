@@ -76,6 +76,23 @@ TokenSave Core is intended to contain reusable engine functionality, while platf
 | Compatibility | Stable, versioned public interfaces once mature |
 | Independence | No mandatory dependency on a specific AI platform |
 
+## Documentation
+
+Developer documentation for this crate lives in `docs/`:
+[API](docs/API.md), [Architecture](docs/ARCHITECTURE.md) and
+[Benchmarks](docs/BENCHMARKS.md). User documentation for the behavior the
+engine implements lives in the TokenSave CLI user guide, published as the
+[CLI wiki](https://github.com/tokensave-dev/tokensave-cli/wiki):
+
+- [Indexing and Freshness](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/INDEXING.md): indexing, incremental sync and
+  staleness.
+- [Supported Languages](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/LANGUAGES.md): languages and feature tiers.
+- [Multi-Branch Indexing](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/MULTI-BRANCH.md): branch indexes and worktrees.
+- [Open Knowledge Format (OKF)](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/OKF.md): bundle validation, export and
+  import.
+
+This repository has no wiki; do not add user guide pages here.
+
 ## Supported Platforms
 
 Target platforms:
