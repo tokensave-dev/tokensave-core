@@ -205,6 +205,31 @@ impl TokenSave {
         true
     }
 
+    /// Whether the ignore files the scan walk honors (`.gitignore` at any
+    /// level, `.git/info/exclude`, the global ignore file) admit the existing
+    /// file `rel` and every directory above it. Always true when
+    /// `git_ignore` is off or a force-include glob names the file, as for the
+    /// scan walk (#1316).
+    pub(super) fn gitignore_admits_file(
+        &self,
+        rel: &str,
+        abs: &Path,
+        gitignore_cache: &mut WatchIgnore,
+    ) -> bool {
+        if !self.config.git_ignore || crate::config::is_force_included(rel, &self.config) {
+            return true;
+        }
+        let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        let mut dir = self.project_root.clone();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            dir.push(part);
+            if !gitignore_cache.allows(&dir, true) {
+                return false;
+            }
+        }
+        gitignore_cache.allows(abs, false)
+    }
+
     /// Whether the scan walk would index the existing file at `rel`.
     ///
     /// `gitignore_cache` holds, per parent directory, the entries the
