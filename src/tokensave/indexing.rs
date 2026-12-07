@@ -44,6 +44,14 @@ fn is_ruby_source(path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rb") || ext.eq_ignore_ascii_case("rake"))
 }
 
+/// C# source whose every change rebuilds the reopening table, which links
+/// the declarations of a `partial` type across files (#1310).
+fn is_csharp_source(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cs"))
+}
+
 fn is_ruby_template(path: &str) -> bool {
     std::path::Path::new(path)
         .extension()
@@ -959,7 +967,7 @@ impl TokenSave {
         self.db.end_bulk_load().await?;
         fts_span.finish();
         let edge_span = crate::profile::span(IndexPhase::EdgeBuild);
-        self.db.rebuild_ruby_reopenings().await?;
+        self.db.rebuild_reopenings().await?;
         self.rebuild_rails_routes_best_effort(true).await;
         self.db.rebuild_trait_dispatch_callers().await?;
         edge_span.finish();
@@ -1444,6 +1452,7 @@ impl TokenSave {
         // canonical form is forward-slash (#87).
         let file_paths = normalize_rel_paths(file_paths);
         let mut ruby_changed = file_paths.iter().any(|path| is_ruby_source(path));
+        let csharp_changed = file_paths.iter().any(|path| is_csharp_source(path));
 
         // Files deleted from disk produce no extraction, so the replace-on-
         // reindex path below would never drop their rows — prune them here,
@@ -1630,8 +1639,8 @@ impl TokenSave {
             }
         }
 
-        if ruby_changed {
-            self.db.rebuild_ruby_reopenings().await?;
+        if ruby_changed || csharp_changed {
+            self.db.rebuild_reopenings().await?;
         }
         self.rebuild_rails_routes_best_effort(ruby_changed).await;
         self.db.rebuild_trait_dispatch_callers().await?;
@@ -2037,6 +2046,11 @@ impl TokenSave {
             .chain(stale.iter())
             .chain(new_files.iter())
             .any(|path| is_ruby_source(path));
+        let csharp_changed = removed
+            .iter()
+            .chain(stale.iter())
+            .chain(new_files.iter())
+            .any(|path| is_csharp_source(path));
 
         // Remove deleted files
         for path in &removed {
@@ -2242,8 +2256,8 @@ impl TokenSave {
         }
 
         let edge_span = crate::profile::span(SyncPhase::EdgeBuild);
-        if ruby_changed {
-            self.db.rebuild_ruby_reopenings().await?;
+        if ruby_changed || csharp_changed {
+            self.db.rebuild_reopenings().await?;
         }
         self.rebuild_rails_routes_best_effort(
             removed

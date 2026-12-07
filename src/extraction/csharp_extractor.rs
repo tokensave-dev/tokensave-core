@@ -71,11 +71,14 @@ impl CSharpExtractor {
         // Record .NET 10/11 file-based app directives (`#:include`, `#:project`, `#:package`).
         Self::emit_file_based_directives(&mut state, &file_directives);
 
-        // Walk the AST.
+        // Walk the AST. A file-scoped namespace stays on the stack until the
+        // end of the walk; drop it with the file entry.
         let root = tree.root_node();
+        let file_depth = state.node_stack.len();
         Self::visit_children(&mut state, root);
         Self::extract_top_level_program(&mut state, root);
 
+        state.node_stack.truncate(file_depth);
         state.node_stack.pop();
 
         state.build_result(start)
@@ -461,6 +464,14 @@ impl CSharpExtractor {
         } else {
             // For file-scoped namespace, visit remaining children
             Self::visit_children(state, node);
+            if node.kind() == "file_scoped_namespace_declaration" {
+                // `namespace Shop;` scopes the declarations that follow it,
+                // which the grammar parses as its siblings: keep it on the
+                // stack until the end of the file (#1310), so their
+                // qualified names and `Contains` edges match a braced
+                // `namespace Shop { ... }`.
+                return;
+            }
         }
         state.node_stack.pop();
     }
@@ -2369,7 +2380,48 @@ impl CSharpExtractor {
             Self::collect_parameter_types(state, params, &mut vars);
         }
         Self::collect_local_types(state, body, self_type.as_deref(), &mut vars);
-        Self::emit_typed_calls(state, body, fn_node_id, self_type.as_deref(), &vars);
+        let overloads = super::csharp_overloads::collect(state, owner);
+        let mut picked = Vec::new();
+        Self::emit_typed_calls(
+            state,
+            body,
+            fn_node_id,
+            self_type.as_deref(),
+            &vars,
+            &overloads,
+            &mut picked,
+        );
+        Self::drop_overload_ties(state, fn_node_id, self_type.as_deref(), &picked);
+    }
+
+    /// Removes the name refs of calls whose overload the extractor picked
+    /// (#1310): the bare `Run`, `this.Run` and typed `Type::Run` refs at the
+    /// call's position would only reach the resolver as a tie.
+    fn drop_overload_ties(
+        state: &mut ExtractionState,
+        fn_node_id: &str,
+        self_type: Option<&str>,
+        picked: &[(u32, u32, String)],
+    ) {
+        if picked.is_empty() {
+            return;
+        }
+        state.unresolved_refs.retain(|r| {
+            r.reference_kind != EdgeKind::Calls
+                || r.from_node_id != fn_node_id
+                || !picked.iter().any(|(line, column, name)| {
+                    r.line == *line
+                        && r.column == *column
+                        && (r.reference_name == *name
+                            || r.reference_name.strip_prefix("this.") == Some(name.as_str())
+                            || self_type.is_some_and(|ty| {
+                                r.reference_name
+                                    .strip_prefix(ty)
+                                    .and_then(|rest| rest.strip_prefix("::"))
+                                    == Some(name.as_str())
+                            }))
+                })
+        });
     }
 
     fn enclosing_type_decl(node: TsNode<'_>) -> Option<TsNode<'_>> {
@@ -2711,18 +2763,50 @@ impl CSharpExtractor {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recursive walker threading the per-body lookup tables"
+    )]
     fn emit_typed_calls(
         state: &mut ExtractionState,
         node: TsNode<'_>,
         fn_node_id: &str,
         self_type: Option<&str>,
         vars: &VarTypes,
+        overloads: &super::csharp_overloads::Overloads,
+        picked: &mut Vec<(u32, u32, String)>,
     ) {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             match child.kind() {
                 "method_declaration" | "constructor_declaration" | "class_declaration" => continue,
                 "invocation_expression" => {
+                    let var_type = |name: &str| vars.get(name).cloned().flatten();
+                    if let Some(target) =
+                        super::csharp_overloads::resolve_call(state, child, overloads, &var_type)
+                    {
+                        let line = child.start_position().row as u32;
+                        let column = child.start_position().column as u32;
+                        let name = child
+                            .child_by_field_name("function")
+                            .map(|f| match f.child_by_field_name("name") {
+                                Some(n) => state.node_text(n),
+                                None => state.node_text(f),
+                            })
+                            .unwrap_or_default();
+                        state.edges.push(Edge {
+                            source: fn_node_id.to_string(),
+                            target,
+                            kind: EdgeKind::Calls,
+                            line: Some(line),
+                            resolved_by: None,
+                        });
+                        picked.push((line, column, name));
+                        Self::emit_typed_calls(
+                            state, child, fn_node_id, self_type, vars, overloads, picked,
+                        );
+                        continue;
+                    }
                     let typed = child
                         .child_by_field_name("function")
                         .filter(|f| f.kind() == "member_access_expression")
@@ -2771,7 +2855,7 @@ impl CSharpExtractor {
                 }
                 _ => {}
             }
-            Self::emit_typed_calls(state, child, fn_node_id, self_type, vars);
+            Self::emit_typed_calls(state, child, fn_node_id, self_type, vars, overloads, picked);
         }
     }
 }
