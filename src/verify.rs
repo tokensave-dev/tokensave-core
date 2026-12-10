@@ -268,14 +268,19 @@ async fn inspect(root: &Path, deep: bool, report: &mut Report) -> Result<bool> {
         ("DANGLING_PARENT", "SELECT COUNT(*) FROM nodes n WHERE n.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM nodes p WHERE p.id=n.parent_id)"),
         ("DANGLING_REFERENCE", "SELECT COUNT(*) FROM unresolved_refs r WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=r.from_node_id)"),
         ("ORPHAN_VECTOR", "SELECT COUNT(*) FROM vectors v WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=v.node_id)"),
-        ("ORPHAN_AMBIGUOUS_CALL", "SELECT COUNT(*) FROM ambiguous_calls a WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=a.from_node_id)"),
+        ("ORPHAN_AMBIGUOUS_CALL", "SELECT COUNT(*) FROM ambiguous_calls a WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=a.from_node_id AND n.file_path=a.file_path) OR NOT EXISTS (SELECT 1 FROM files f WHERE f.path=a.file_path)"),
         ("INVALID_DISPATCH_RELATION", "SELECT COUNT(*) FROM trait_dispatch_callers d WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=d.concrete_method_id) OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=d.trait_method_id) OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=d.caller_id)"),
     ] {
         let mut rows = tx.query(sql, ()).await?;
         if let Some(row) = rows.next().await? {
             let count: i64 = row.get(0)?;
             if count != 0 {
-                report.add(code, "error", format!("{count} records"), "Preserve a backup; targeted structural repair is not yet implemented.");
+                let guidance = if code == "ORPHAN_AMBIGUOUS_CALL" {
+                    "Preserve a backup and run tokensave sync -f to rebuild the index."
+                } else {
+                    "Preserve a backup; targeted structural repair is not yet implemented."
+                };
+                report.add(code, "error", format!("{count} records"), guidance);
             }
         }
     }

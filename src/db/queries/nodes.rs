@@ -700,19 +700,23 @@ impl Database {
         files: &[String],
         calls: &[AmbiguousCall],
     ) -> Result<()> {
-        for file in files {
-            self.conn()
-                .execute(
-                    "DELETE FROM ambiguous_calls WHERE file_path = ?1",
-                    params![file.as_str()],
-                )
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to clear ambiguous calls: {e}"),
-                    operation: "replace_ambiguous_calls".to_string(),
-                })?;
+        if files.is_empty() && calls.is_empty() {
+            return Ok(());
         }
-        self.insert_ambiguous_calls(calls).await
+        let _write_guard = self.lock_writes().await;
+        let tx = self.conn().transaction().await?;
+        if !files.is_empty() {
+            let stmt = tx
+                .prepare("DELETE FROM ambiguous_calls WHERE file_path = ?1")
+                .await?;
+            for file in files {
+                stmt.execute(params![file.as_str()]).await?;
+                stmt.reset();
+            }
+        }
+        Self::insert_ambiguous_calls(&tx, calls).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Replaces the recorded ambiguities for a set of *references* (#484).
@@ -733,51 +737,53 @@ impl Database {
         refs: &[AmbiguityRefKey],
         calls: &[AmbiguousCall],
     ) -> Result<()> {
-        if refs.is_empty() {
-            return self.insert_ambiguous_calls(calls).await;
+        if refs.is_empty() && calls.is_empty() {
+            return Ok(());
         }
-
-        // One prepared statement inside one transaction, as `insert_unresolved_refs`
-        // does: this loop is per re-attempted reference rather than per file, so
-        // a sync that touches a lot of names would otherwise pay a round trip
-        // and an implicit transaction for each one.
-        let err = |e: libsql::Error, what: &str| TokenSaveError::Database {
-            message: format!("failed to {what}: {e}"),
-            operation: "replace_ambiguous_calls_for_refs".to_string(),
-        };
-        self.conn()
-            .execute("BEGIN", ())
-            .await
-            .map_err(|e| err(e, "begin"))?;
-        let stmt = self
-            .conn()
-            .prepare(
-                "DELETE FROM ambiguous_calls
-                 WHERE from_node_id = ?1 AND reference_name = ?2
-                   AND file_path = ?3 AND line = ?4",
-            )
-            .await
-            .map_err(|e| err(e, "prepare"))?;
-        for key in refs {
-            stmt.execute(params![
-                key.from_node_id.as_str(),
-                key.reference_name.as_str(),
-                key.file_path.as_str(),
-                i64::from(key.line)
-            ])
-            .await
-            .map_err(|e| err(e, "clear ambiguous call"))?;
-            stmt.reset();
+        let _write_guard = self.lock_writes().await;
+        let tx = self.conn().transaction().await?;
+        if !refs.is_empty() {
+            let stmt = tx
+                .prepare(
+                    "DELETE FROM ambiguous_calls
+                     WHERE from_node_id = ?1 AND reference_name = ?2
+                       AND file_path = ?3 AND line = ?4",
+                )
+                .await?;
+            for key in refs {
+                stmt.execute(params![
+                    key.from_node_id.as_str(),
+                    key.reference_name.as_str(),
+                    key.file_path.as_str(),
+                    i64::from(key.line)
+                ])
+                .await?;
+                stmt.reset();
+            }
         }
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| err(e, "commit"))?;
-
-        self.insert_ambiguous_calls(calls).await
+        Self::insert_ambiguous_calls(&tx, calls).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    async fn insert_ambiguous_calls(&self, calls: &[AmbiguousCall]) -> Result<()> {
+    async fn insert_ambiguous_calls(
+        tx: &libsql::Transaction,
+        calls: &[AmbiguousCall],
+    ) -> Result<()> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        // Check the caller and file in the same statement as the insert. A
+        // resolution result can outlive the caller it was computed from.
+        let stmt = tx
+            .prepare(
+                "INSERT OR REPLACE INTO ambiguous_calls
+                 (from_node_id, reference_name, file_path, line, candidate_node_ids)
+                 SELECT ?1, ?2, ?3, ?4, ?5
+                 WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND file_path = ?3)
+                   AND EXISTS (SELECT 1 FROM files WHERE path = ?3)",
+            )
+            .await?;
         for call in calls {
             let encoded = serde_json::to_string(&call.candidate_node_ids).map_err(|e| {
                 TokenSaveError::Database {
@@ -785,24 +791,15 @@ impl Database {
                     operation: "replace_ambiguous_calls".to_string(),
                 }
             })?;
-            self.conn()
-                .execute(
-                    "INSERT OR REPLACE INTO ambiguous_calls
-                     (from_node_id, reference_name, file_path, line, candidate_node_ids)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        call.from_node_id.as_str(),
-                        call.reference_name.as_str(),
-                        call.file_path.as_str(),
-                        i64::from(call.line),
-                        encoded.as_str()
-                    ],
-                )
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to record ambiguous call: {e}"),
-                    operation: "replace_ambiguous_calls".to_string(),
-                })?;
+            stmt.execute(params![
+                call.from_node_id.as_str(),
+                call.reference_name.as_str(),
+                call.file_path.as_str(),
+                i64::from(call.line),
+                encoded.as_str()
+            ])
+            .await?;
+            stmt.reset();
         }
         Ok(())
     }
@@ -1141,8 +1138,12 @@ impl Database {
         Ok(out)
     }
 
-    /// Deletes all nodes (and cascading edges, unresolved refs, vectors) for a file.
+    /// Deletes a file's nodes, edges, references, vectors and ambiguity records.
     pub async fn delete_nodes_by_file(&self, file_path: &str) -> Result<()> {
+        self.delete_file_graph(file_path, false).await
+    }
+
+    pub(super) async fn delete_file_graph(&self, file_path: &str, remove_file: bool) -> Result<()> {
         debug_assert!(
             !file_path.is_empty(),
             "delete_nodes_by_file called with empty file_path"
@@ -1157,57 +1158,32 @@ impl Database {
         // SQLite rejects as "cannot start a transaction within a transaction"
         // (#563).
         let _write_guard = self.lock_writes().await;
-        self.conn()
-            .execute(
-                "DELETE FROM executable_body_fts WHERE file_path = ?1",
-                params![file_path],
-            )
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to delete executable body documents: {e}"),
-                operation: "delete_nodes_by_file".to_string(),
-            })?;
+        let tx_span = super::super::profiled::transaction_span();
+        let tx = self.conn().transaction().await?;
+        tx.execute(
+            "DELETE FROM executable_body_fts WHERE file_path = ?1",
+            params![file_path],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM ambiguous_calls WHERE file_path = ?1",
+            params![file_path],
+        )
+        .await?;
 
-        // Gather node IDs for the file first.
         let node_ids: Vec<String> = {
-            let mut rows = self
-                .conn()
+            let mut rows = tx
                 .query(
                     "SELECT id FROM nodes WHERE file_path = ?1",
                     params![file_path],
                 )
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to query node ids: {e}"),
-                    operation: "delete_nodes_by_file".to_string(),
-                })?;
-
+                .await?;
             let mut ids = Vec::new();
-            while let Some(row) = rows.next().await.map_err(|e| TokenSaveError::Database {
-                message: format!("failed to read node id: {e}"),
-                operation: "delete_nodes_by_file".to_string(),
-            })? {
-                ids.push(row.get::<String>(0).map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to read node id value: {e}"),
-                    operation: "delete_nodes_by_file".to_string(),
-                })?);
+            while let Some(row) = rows.next().await? {
+                ids.push(row.get(0)?);
             }
             ids
         };
-
-        if node_ids.is_empty() {
-            return Ok(());
-        }
-
-        let tx_span = super::super::profiled::transaction_span();
-        let tx = self
-            .conn()
-            .transaction()
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to begin transaction: {e}"),
-                operation: "delete_nodes_by_file".to_string(),
-            })?;
 
         for id in &node_ids {
             tx.execute(
@@ -1248,6 +1224,10 @@ impl Database {
                 operation: "delete_nodes_by_file".to_string(),
             })?;
 
+        if remove_file {
+            tx.execute("DELETE FROM files WHERE path = ?1", params![file_path])
+                .await?;
+        }
         tx.commit()
             .await
             .map(|()| tx_span.finish())
