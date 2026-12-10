@@ -209,7 +209,7 @@ pub(crate) fn corruption_refusal(db_path: &Path, detail: impl std::fmt::Display)
 // Sync lock — prevents concurrent sync/index operations
 // ---------------------------------------------------------------------------
 
-/// RAII guard that holds the sync lockfile open. Removing the lockfile on drop
+/// RAII guard that owns the sync lockfile. Removing the lockfile on drop
 /// is best-effort; if it fails (e.g. permissions), the stale-PID check on the
 /// next attempt will reclaim it.
 ///
@@ -352,7 +352,7 @@ fn sync_lock_path(project_root: &Path) -> PathBuf {
 }
 
 /// Serialize stale-file removal with other reclaimers. A normal creator
-/// still uses create_new and can win the slot after the abandoned file goes.
+/// can still win the slot after the abandoned file is removed.
 pub(crate) fn reclaim_abandoned_lock(path: &Path, pid: u32) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
     let parent = path
@@ -434,29 +434,35 @@ pub(crate) fn process_is_gone(pid: u32) -> bool {
     false
 }
 
+/// Publish the PID and the lock together. An interruption before publication
+/// leaves only a staging file, so an empty writer lock cannot block recovery.
+fn publish_sync_lock(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    write!(staging, "{}", std::process::id())?;
+    staging
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// One non-blocking attempt to take the sync lock.
 ///
 /// Live contention is returned as [`SyncLockAttempt::Held`]; filesystem and
 /// permission failures and malformed lockfiles stay `Err`, so a caller that
 /// waits for contention never hides them. A live lock is never removed.
 fn attempt_sync_lock(project_root: &Path) -> Result<SyncLockAttempt> {
-    use std::io::Write;
     let lock_path = sync_lock_path(project_root);
-    let pid = std::process::id();
 
     let mut attempt = 0;
     let contents = loop {
         attempt += 1;
-        // Fast path: try atomic create.
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut f) => {
-                let _ = write!(f, "{pid}");
-                return Ok(SyncLockAttempt::Acquired(SyncLockGuard { path: lock_path }));
-            }
+        match publish_sync_lock(&lock_path) {
+            Ok(()) => return Ok(SyncLockAttempt::Acquired(SyncLockGuard { path: lock_path })),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Fall through to stale-check below.
             }
@@ -482,9 +488,8 @@ fn attempt_sync_lock(project_root: &Path) -> Result<SyncLockAttempt> {
         }
     };
     let contents = contents.trim();
-    // `create_new` and the PID write are two steps, so a live owner can be
-    // observed with an empty file. Anything else that is not a PID is
-    // malformed and is never broken.
+    // An older writer can still publish an empty file before writing its
+    // PID. Preserve it until the owner's identity is known.
     if contents.is_empty() {
         return Ok(SyncLockAttempt::Held { holder_pid: None });
     }
@@ -512,14 +517,9 @@ fn attempt_sync_lock(project_root: &Path) -> Result<SyncLockAttempt> {
             })
         }
     };
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .map_err(|e| TokenSaveError::SyncLock {
-            message: format!("could not reclaim lockfile: {e}"),
-        })?;
-    let _ = write!(f, "{pid}");
+    publish_sync_lock(&lock_path).map_err(|e| TokenSaveError::SyncLock {
+        message: format!("could not reclaim lockfile: {e}"),
+    })?;
     Ok(SyncLockAttempt::Acquired(SyncLockGuard { path: lock_path }))
 }
 
@@ -998,6 +998,19 @@ mod tests {
         let detached = borrowed_index_refusal(None, "master").to_string();
         assert!(detached.contains("detached"), "{detached}");
         assert!(detached.contains("'master'"), "{detached}");
+    }
+
+    #[test]
+    fn sync_lock_publication_preserves_a_live_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SYNC_LOCK_FILENAME);
+        publish_sync_lock(&path).unwrap();
+        assert_eq!(lock_owner(&path).unwrap(), std::process::id());
+
+        let error = publish_sync_lock(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(lock_owner(&path).unwrap(), std::process::id());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
