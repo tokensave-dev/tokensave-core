@@ -203,14 +203,6 @@ impl Database {
 
     /// Deletes a file record and cascades to delete its nodes first.
     pub async fn delete_file(&self, path: &str) -> Result<()> {
-        self.delete_nodes_by_file(path).await?;
-        self.conn()
-            .execute("DELETE FROM files WHERE path = ?1", params![path])
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to delete file: {e}"),
-                operation: "delete_file".to_string(),
-            })?;
-        Ok(())
+        self.delete_file_graph(path, true).await
     }
 }

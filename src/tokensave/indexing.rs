@@ -869,6 +869,7 @@ impl TokenSave {
         // no safe interior seam, hence the check in front of it rather than
         // inside it.
         crate::cancel::check("index")?;
+        let mut ambiguities = Vec::new();
         if !all_unresolved.is_empty() {
             // #253: `from_nodes` borrows from `all_nodes` rather than
             // cloning it into its caches; the remaining peak here is
@@ -882,11 +883,7 @@ impl TokenSave {
             // Ties are recorded rather than dropped, so a caller can pick the
             // intended target and `dead_code` can tell "referenced, target
             // unknown" from "uncalled" (#412).
-            let ambiguity_files: Vec<String> = self.scan_files();
-            let _ = self
-                .db
-                .replace_ambiguous_calls(&ambiguity_files, &resolution.ambiguous)
-                .await;
+            ambiguities = resolution.ambiguous;
             all_edges.extend(resolver.create_edges(&resolution.resolved));
             // Propagate call edges across build-config variants (Rust `#[cfg]`
             // twins, Go platform files) so an inactive-platform definition is
@@ -941,6 +938,9 @@ impl TokenSave {
             .await?;
         self.db.insert_edges(&all_edges).await?;
         self.db.upsert_files(&file_records).await?;
+        // The clear already removed every old ambiguity. The new records can
+        // be written once their callers and files exist.
+        self.db.replace_ambiguous_calls(&[], &ambiguities).await?;
 
         // Durably record every raw unresolved reference extracted this pass —
         // not just the leftovers `resolve_all` couldn't bind. A full index
@@ -1289,22 +1289,20 @@ impl TokenSave {
     /// references it never looked at — the `area` ambiguity in an untouched
     /// caller that `tests/incremental_resolution_test.rs` watches for. It
     /// clears by reference instead.
-    ///
-    /// Best effort in both branches, matching the `let _ =` this replaces: a
-    /// lost ambiguity record degrades an explanation, and is not worth failing
-    /// a sync that has already written its nodes and edges.
-    async fn write_ambiguities(&self, resolution: &StreamedResolution, incremental: bool) {
+    async fn write_ambiguities(
+        &self,
+        resolution: &StreamedResolution,
+        incremental: bool,
+    ) -> Result<()> {
         if incremental {
-            let _ = self
-                .db
+            self.db
                 .replace_ambiguous_calls_for_refs(&resolution.attempted_refs, &resolution.ambiguous)
-                .await;
+                .await
         } else {
             let files = self.scan_files();
-            let _ = self
-                .db
+            self.db
                 .replace_ambiguous_calls(&files, &resolution.ambiguous)
-                .await;
+                .await
         }
     }
 
@@ -1623,7 +1621,7 @@ impl TokenSave {
                 // from `size_of` arithmetic rather than from RSS.
                 crate::memstats::record("sync:resolve:refs");
                 // See the full-index site: ambiguities are kept, not dropped.
-                self.write_ambiguities(&resolution, incremental).await;
+                self.write_ambiguities(&resolution, incremental).await?;
                 let edges = resolver.create_edges(resolved_refs);
                 if !edges.is_empty() {
                     self.db.insert_edges(&edges).await?;
@@ -2231,7 +2229,7 @@ impl TokenSave {
                 // from `size_of` arithmetic rather than from RSS.
                 crate::memstats::record("sync:resolve:refs");
                 // See the full-index site: ambiguities are kept, not dropped.
-                self.write_ambiguities(&resolution, incremental).await;
+                self.write_ambiguities(&resolution, incremental).await?;
                 let edges = resolver.create_edges(resolved_refs);
                 if !edges.is_empty() {
                     self.db.insert_edges(&edges).await?;
