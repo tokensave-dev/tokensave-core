@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use super::guard::{delete_db_files, is_pid_alive};
 use super::TokenSave;
-use crate::config::{get_tokensave_dir, load_config, save_config};
+use crate::config::{get_config_path, get_tokensave_dir, load_config, save_config};
 use crate::errors::{Result, TokenSaveError};
 
 /// The initialization lock, in the checkout's state directory.
@@ -267,9 +267,13 @@ impl TokenSave {
             &source_dir,
             crate::branch::current_branch(source).as_deref(),
         );
-        let mut config = load_config(source)?;
-        config.root_dir = root.to_string_lossy().to_string();
-        save_config(root, &config)?;
+        // The source is only a seed. A checkout can already have an explicit
+        // configuration even before it has an index.
+        if !get_config_path(root).try_exists()? {
+            let mut config = load_config(source)?;
+            config.root_dir = root.to_string_lossy().to_string();
+            save_config(root, &config)?;
+        }
         crate::branch::copy_branch_db(&source_db, &get_tokensave_dir(root).join("tokensave.db"))
             .await?;
         // `init` on an existing database keeps its contents and adds what a
@@ -391,6 +395,28 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn seeding_preserves_the_target_checkout_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (main, wt) = repository(tmp.path());
+        let target_config = crate::config::TokenSaveConfig {
+            auto_track: false,
+            exclude: vec!["src/wt.rs".into()],
+            ..Default::default()
+        };
+        save_config(&wt, &target_config).unwrap();
+        let _ = TokenSave::ensure_initialized(&main).await.unwrap();
+
+        let (index, outcome) = TokenSave::ensure_initialized(&wt).await.unwrap();
+        assert!(
+            matches!(outcome, EnsureOutcome::Seeded { .. }),
+            "{outcome:?}"
+        );
+        assert!(!index.get_config().auto_track);
+        assert_eq!(index.get_config().exclude, target_config.exclude);
+        assert!(index.db().get_file("src/wt.rs").await.unwrap().is_none());
     }
 
     #[tokio::test]
