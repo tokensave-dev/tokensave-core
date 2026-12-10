@@ -117,42 +117,80 @@ fn holder_is_live(path: &Path, contents: &str) -> bool {
     }
 }
 
+/// Writes the PID before publishing it. Replacing an abandoned lock keeps the
+/// final path occupied, so an ordinary creator cannot slip into the recovery
+/// window and assume the old build was complete.
+fn publish_init_owner(path: &Path, replace: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write!(staged, "{}", std::process::id())?;
+    if replace {
+        staged.persist(path)
+    } else {
+        staged.persist_noclobber(path)
+    }
+    .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn reclaim_init_owner(path: &Path, observed: &str) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+
+    let _gate = match super::guard::try_lock_reclamation(path) {
+        Ok(gate) => gate,
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let current = match std::fs::read_to_string(path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if current != observed || holder_is_live(path, &current) {
+        return Ok(false);
+    }
+    publish_init_owner(path, true)?;
+    Ok(true)
+}
+
 fn try_lock(root: &Path) -> Result<LockAttempt> {
-    use std::io::Write;
+    use std::io::ErrorKind;
+
     let path = init_lock_path(root);
-    let mut reclaimed = false;
-    for _ in 0..3 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
-                return Ok(LockAttempt::Acquired(InitLock { path, reclaimed }));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(TokenSaveError::Config {
-                    message: format!("could not create '{}': {e}", path.display()),
-                })
-            }
+    let lock_error = |action, error| TokenSaveError::Config {
+        message: format!("could not {action} '{}': {error}", path.display()),
+    };
+    match publish_init_owner(&path, false) {
+        Ok(()) => {
+            return Ok(LockAttempt::Acquired(InitLock {
+                path,
+                reclaimed: false,
+            }))
         }
-        match std::fs::read_to_string(&path) {
-            Ok(contents) if holder_is_live(&path, &contents) => return Ok(LockAttempt::Held),
-            // A dead holder: take its place and finish its work.
-            Ok(_) => {
-                let _ = std::fs::remove_file(&path);
-                reclaimed = true;
-            }
-            // Released between the create and the read: try again.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(TokenSaveError::Config {
-                    message: format!("could not read '{}': {e}", path.display()),
-                })
-            }
-        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(lock_error("create lock", error)),
+    }
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        // A peer can finish between publication and this read. The next
+        // iteration rechecks the completed index after taking the lock.
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(LockAttempt::Held),
+        Err(error) => return Err(lock_error("read lock", error)),
+    };
+    if !holder_is_live(&path, &contents)
+        && reclaim_init_owner(&path, &contents)
+            .map_err(|error| lock_error("reclaim lock", error))?
+    {
+        return Ok(LockAttempt::Acquired(InitLock {
+            path,
+            reclaimed: true,
+        }));
     }
     Ok(LockAttempt::Held)
 }
@@ -417,6 +455,24 @@ mod tests {
         assert!(!index.get_config().auto_track);
         assert_eq!(index.get_config().exclude, target_config.exclude);
         assert!(index.db().get_file("src/wt.rs").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_observation_cannot_replace_the_new_initializer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INIT_LOCK_FILENAME);
+        let old_owner = "an abandoned lock";
+        std::fs::write(&path, old_owner).unwrap();
+        let observed = std::fs::read_to_string(&path).unwrap();
+
+        // Another process published its current ownership before this
+        // observer acquired the short reclamation gate.
+        publish_init_owner(&path, true).unwrap();
+        assert!(!reclaim_init_owner(&path, &observed).unwrap());
+        assert_eq!(
+            super::super::guard::lock_owner(&path).unwrap(),
+            std::process::id()
+        );
     }
 
     #[tokio::test]
