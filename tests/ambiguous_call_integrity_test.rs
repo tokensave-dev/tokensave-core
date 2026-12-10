@@ -239,6 +239,7 @@ async fn branch_switch_keeps_ambiguities_in_their_own_branch() {
 
     git(root, &["switch", "-q", "main"]);
     let main = TokenSave::open(root).await.expect("reopen main");
+    main.sync().await.expect("refresh main after checkout");
     assert!(!calls(&main, CHANGE).await.is_empty());
     assert_clean(root).await;
 }
