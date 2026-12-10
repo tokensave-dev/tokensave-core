@@ -1013,6 +1013,42 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_pid_write_leaves_no_sync_lock() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        const CHILD_ROOT: &str = "TOKENSAVE_TEST_SYNC_LOCK_LIMIT_ROOT";
+        const TEST_NAME: &str = "tokensave::guard::tests::failed_pid_write_leaves_no_sync_lock";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            assert!(try_acquire_sync_lock(Path::new(&root)).is_err());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(get_tokensave_dir(root)).unwrap();
+        // Force a write failure after file creation, without making the state
+        // directory itself read-only. Depending on the signal disposition,
+        // the child receives SIGXFSZ or a write error.
+        let output = Command::new("sh")
+            .args(["-c", r#"ulimit -f 0 && exec "$@""#, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ROOT, root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.signal() == Some(libc::SIGXFSZ)
+                || (output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed")),
+            "{output:?}"
+        );
+        assert!(!sync_lock_path(root).exists());
+        assert!(try_acquire_sync_lock(root).is_ok());
+    }
+
     #[test]
     fn lock_owner_only_accepts_a_single_pid() {
         let dir = tempfile::tempdir().unwrap();
