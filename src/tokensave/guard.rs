@@ -354,6 +354,17 @@ fn sync_lock_path(project_root: &Path) -> PathBuf {
 /// Serialize stale-file removal with other reclaimers. A normal creator
 /// can still win the slot after the abandoned file is removed.
 pub(crate) fn reclaim_abandoned_lock(path: &Path, pid: u32) -> std::io::Result<std::fs::File> {
+    let gate = try_lock_reclamation(path)?;
+    if lock_owner(path)? != pid || !process_is_gone(pid) {
+        return Err(std::io::Error::other("lock has an active or unknown owner"));
+    }
+    std::fs::remove_file(path)?;
+    Ok(gate)
+}
+
+/// Takes the state directory's short-lived lock for inspecting and reclaiming
+/// a stale ownership file.
+pub(super) fn try_lock_reclamation(path: &Path) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
     let parent = path
         .parent()
@@ -365,10 +376,6 @@ pub(crate) fn reclaim_abandoned_lock(path: &Path, pid: u32) -> std::io::Result<s
         .write(true)
         .open(parent.join(LOCK_RECLAIM_FILENAME))?;
     fs2::FileExt::try_lock_exclusive(&gate)?;
-    if lock_owner(path)? != pid || !process_is_gone(pid) {
-        return Err(Error::other("lock has an active or unknown owner"));
-    }
-    std::fs::remove_file(path)?;
     Ok(gate)
 }
 
