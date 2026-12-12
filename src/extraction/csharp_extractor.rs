@@ -2401,7 +2401,7 @@ impl CSharpExtractor {
         self_type: Option<&str>,
         vars: &mut VarTypes,
     ) {
-        let scopes: Vec<_> = std::iter::successors(decl.parent(), |node| node.parent())
+        let scopes: Vec<_> = std::iter::successors(decl.parent(), TsNode::parent)
             .take_while(|node| Some(*node) != owner)
             .collect();
         for scope in scopes.into_iter().rev() {
