@@ -219,19 +219,32 @@ jobs:
       - name: Check medium
         run: cargo check --workspace --all-targets --locked --no-default-features --features medium
 
+  audit:
+    name: RustSec audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-audit@0.22.2
+      - run: cargo-audit audit --deny unsound --deny yanked
+
   # Single required check. A skipped matrix job reports under its unexpanded
   # name (`Test ${{ matrix.name }}`), so per-platform checks can't be required.
   ci-ok:
     name: CI OK
     if: always()
-    needs: [changes, test, test-macos, clippy, msrv, fmt, features]
+    needs: [changes, test, test-macos, clippy, msrv, fmt, features, audit]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if a gated job failed
-        # Only 'failure' is fatal: GitHub macOS runners frequently fail to
+        # A cancelled RustSec audit cannot pass. GitHub macOS runners can fail to
         # allocate and the Test macOS job ends 'cancelled' (documented flake),
         # which would otherwise turn this aggregate red for non-code reasons.
         # Run-level cancellation cancels this job too, so it never reports
         # success for a cancelled run.
-        if: contains(needs.*.result, 'failure')
+        if: contains(needs.*.result, 'failure') || needs.audit.result != 'success'
         run: exit 1

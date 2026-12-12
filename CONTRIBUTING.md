@@ -22,6 +22,7 @@ cargo fmt --all -- --check
 cargo test --locked
 cargo test --locked --no-default-features --features lite
 cargo check --locked --all-targets --no-default-features --features medium
+cargo audit --deny unsound --deny yanked
 ```
 
 Releases are published to crates.io only; GitHub carries no release binaries
