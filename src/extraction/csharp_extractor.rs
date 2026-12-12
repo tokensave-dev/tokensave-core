@@ -263,26 +263,8 @@ impl CSharpExtractor {
         }
 
         state.node_stack.push((program_name, program_id.clone()));
-        for stmt in &globals {
-            let mut local_fn: Option<TsNode<'_>> = None;
-            let mut sc = stmt.walk();
-            if sc.goto_first_child() {
-                loop {
-                    let c = sc.node();
-                    if c.kind() == "local_function_statement" {
-                        local_fn = Some(c);
-                        break;
-                    }
-                    if !sc.goto_next_sibling() {
-                        break;
-                    }
-                }
-            }
-            if let Some(fn_node) = local_fn {
-                Self::visit_local_function(state, fn_node);
-            } else {
-                Self::extract_call_sites(state, *stmt, &program_id);
-            }
+        for stmt in globals {
+            Self::extract_call_sites(state, stmt, &program_id);
         }
         state.node_stack.pop();
     }
@@ -305,7 +287,7 @@ impl CSharpExtractor {
         state.nodes.push(Node {
             id: id.clone(),
             kind: NodeKind::Function,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -341,8 +323,13 @@ impl CSharpExtractor {
                 resolved_by: None,
             });
         }
+        Self::extract_attributes_from_declaration(state, node, &id);
+        Self::extract_parameter_attributes(state, node, &id);
         if let Some(body) = node.child_by_field_name("body") {
+            state.node_stack.push((name, id.clone()));
             Self::extract_call_sites(state, body, &id);
+            Self::extract_typed_calls(state, node, body, &id);
+            state.node_stack.pop();
         }
     }
 
@@ -1000,8 +987,10 @@ impl CSharpExtractor {
 
         // Extract call sites from the method body.
         if let Some(body) = node.child_by_field_name("body") {
+            state.node_stack.push((name.clone(), id.clone()));
             Self::extract_call_sites(state, body, &id);
             Self::extract_typed_calls(state, node, body, &id);
+            state.node_stack.pop();
             super::winforms::extract(state, body, &name, &id);
         }
     }
@@ -1023,7 +1012,7 @@ impl CSharpExtractor {
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::Constructor,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -1069,8 +1058,10 @@ impl CSharpExtractor {
 
         // Extract call sites from the constructor body.
         if let Some(body) = node.child_by_field_name("body") {
+            state.node_stack.push((name, id.clone()));
             Self::extract_call_sites(state, body, &id);
             Self::extract_typed_calls(state, node, body, &id);
+            state.node_stack.pop();
         }
     }
 
@@ -1126,7 +1117,7 @@ impl CSharpExtractor {
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::CSharpProperty,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -1169,7 +1160,9 @@ impl CSharpExtractor {
         // Extract attributes on this property/indexer.
         Self::extract_attributes_from_declaration(state, node, &id);
 
+        state.node_stack.push((name, id.clone()));
         Self::extract_member_call_sites(state, node, &id);
+        state.node_stack.pop();
     }
 
     /// Extract field declarations.
@@ -1465,7 +1458,7 @@ impl CSharpExtractor {
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::Event,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -1510,7 +1503,9 @@ impl CSharpExtractor {
 
         // Calls in `add`/`remove` accessor bodies (#637). An
         // `event_field_declaration` has no accessors, so this is a no-op there.
+        state.node_stack.push((name, id.clone()));
         Self::extract_member_call_sites(state, node, &id);
+        state.node_stack.pop();
     }
 
     /// Extract attribute lists as `AnnotationUsage` nodes with Annotates edges.
@@ -2243,7 +2238,8 @@ impl CSharpExtractor {
                 });
                 Self::extract_call_sites(state, node, fn_node_id);
             }
-            // Skip nested declarations.
+            "local_function_statement" => Self::visit_local_function(state, node),
+            // Skip other nested declarations.
             "method_declaration" | "constructor_declaration" | "class_declaration" => {}
             _ => {
                 Self::extract_call_sites(state, node, fn_node_id);
@@ -2376,6 +2372,9 @@ impl CSharpExtractor {
         if let Some(owner) = owner {
             Self::collect_member_types(state, owner, &mut vars);
         }
+        if decl.kind() == "local_function_statement" {
+            Self::collect_captured_types(state, decl, owner, self_type.as_deref(), &mut vars);
+        }
         if let Some(params) = decl.child_by_field_name("parameters") {
             Self::collect_parameter_types(state, params, &mut vars);
         }
@@ -2392,6 +2391,43 @@ impl CSharpExtractor {
             &mut picked,
         );
         Self::drop_overload_ties(state, fn_node_id, self_type.as_deref(), &picked);
+    }
+
+    /// Collect parameters and block locals along the path to a local function.
+    fn collect_captured_types(
+        state: &ExtractionState,
+        decl: TsNode<'_>,
+        owner: Option<TsNode<'_>>,
+        self_type: Option<&str>,
+        vars: &mut VarTypes,
+    ) {
+        let scopes: Vec<_> = std::iter::successors(decl.parent(), TsNode::parent)
+            .take_while(|node| Some(*node) != owner)
+            .collect();
+        for scope in scopes.into_iter().rev() {
+            if let Some(params) = scope.child_by_field_name("parameters") {
+                if params.kind() == "parameter_list" {
+                    Self::collect_scoped_parameters(state, params, vars);
+                } else if scope.kind() == "lambda_expression" {
+                    declare_untyped(vars, var_name(state, params));
+                }
+            }
+            if scope.kind() == "block" {
+                let mut cursor = scope.walk();
+                for statement in scope.named_children(&mut cursor) {
+                    if statement.kind() != "local_declaration_statement" {
+                        continue;
+                    }
+                    let mut cursor = statement.walk();
+                    let declaration = statement
+                        .named_children(&mut cursor)
+                        .find(|child| child.kind() == "variable_declaration");
+                    if let Some(var) = declaration {
+                        Self::collect_declaration(state, var, self_type, vars);
+                    }
+                }
+            }
+        }
     }
 
     /// Removes the name refs of calls whose overload the extractor picked
@@ -2558,8 +2594,8 @@ impl CSharpExtractor {
                         }
                     }
                 }
-                // Variables introduced inside an expression: lambda and
-                // local-function parameters, `out` and pattern variables,
+                // Variables introduced inside an expression: lambda
+                // parameters, `out` and pattern variables,
                 // catch variables and query range variables. Most have no
                 // type the extractor can tell, but each hides an inherited
                 // member of the same name (#670).
@@ -2570,7 +2606,7 @@ impl CSharpExtractor {
                     Some(p) => declare_untyped(vars, var_name(state, p)),
                     None => {}
                 },
-                "anonymous_method_expression" | "local_function_statement" => {
+                "anonymous_method_expression" => {
                     if let Some(p) = child.child_by_field_name("parameters") {
                         Self::collect_scoped_parameters(state, p, vars);
                     }
@@ -2597,7 +2633,10 @@ impl CSharpExtractor {
                 | "let_clause"
                 | "join_clause"
                 | "join_into_clause" => Self::declare_designations(state, child, vars),
-                "method_declaration" | "constructor_declaration" | "class_declaration" => {
+                "method_declaration"
+                | "constructor_declaration"
+                | "class_declaration"
+                | "local_function_statement" => {
                     continue;
                 }
                 _ => {}
@@ -2779,7 +2818,10 @@ impl CSharpExtractor {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             match child.kind() {
-                "method_declaration" | "constructor_declaration" | "class_declaration" => continue,
+                "method_declaration"
+                | "constructor_declaration"
+                | "class_declaration"
+                | "local_function_statement" => continue,
                 "invocation_expression" => {
                     let var_type = |name: &str| vars.get(name).cloned().flatten();
                     if let Some(target) =

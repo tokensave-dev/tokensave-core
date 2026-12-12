@@ -86,6 +86,97 @@ public sealed class OrderFactory
 }
 "#;
 
+#[test]
+fn csharp_local_function_owns_its_calls_inside_methods_and_accessors() {
+    let result = CSharpExtractor.extract(
+        "Scope.cs",
+        r#"
+class Example
+{
+    int Method()
+    {
+        int Local() => Target();
+        return Local();
+    }
+    int Property
+    {
+        get
+        {
+            int AccessorLocal() => Target();
+            return AccessorLocal();
+        }
+    }
+    int Target() => 1;
+}
+"#,
+    );
+    for (parent_name, local_name) in [("Method", "Local"), ("Property", "AccessorLocal")] {
+        let parent = result
+            .nodes
+            .iter()
+            .find(|node| node.name == parent_name)
+            .unwrap();
+        let local = result
+            .nodes
+            .iter()
+            .find(|node| node.name == local_name)
+            .unwrap();
+        assert_eq!(local.kind, NodeKind::Function);
+        assert_eq!(
+            local.qualified_name,
+            format!("{}::{local_name}", parent.qualified_name)
+        );
+        assert!(result.edges.iter().any(|edge| {
+            edge.kind == EdgeKind::Contains && edge.source == parent.id && edge.target == local.id
+        }));
+        assert!(result.unresolved_refs.iter().any(|reference| {
+            reference.from_node_id == local.id && reference.reference_name == "Target"
+        }));
+        assert!(!result.unresolved_refs.iter().any(|reference| {
+            reference.from_node_id == parent.id && reference.reference_name == "Target"
+        }));
+    }
+}
+
+#[test]
+fn csharp_local_function_keeps_captured_receiver_types() {
+    let result = CSharpExtractor.extract(
+        "Scope.cs",
+        r#"
+class Example
+{
+    int Method(Service parameter)
+    {
+        var local = new Worker();
+        int Outer()
+        {
+            int Inner() => parameter.Get() + local.Get();
+            return Inner();
+        }
+        return Outer();
+    }
+}
+"#,
+    );
+    let inner = result
+        .nodes
+        .iter()
+        .find(|node| node.name == "Inner")
+        .unwrap();
+    assert_eq!(
+        inner.qualified_name,
+        "Scope.cs::Example::Method::Outer::Inner"
+    );
+    for name in ["Service::Get", "Worker::Get"] {
+        assert!(result.unresolved_refs.iter().any(|reference| {
+            reference.from_node_id == inner.id && reference.reference_name == name
+        }));
+        assert!(!result.unresolved_refs.iter().any(|reference| {
+            reference.from_node_id != inner.id && reference.reference_name == name
+        }));
+    }
+}
+
 const USING_AND_BCL_SRC: &str = r#"
 using System;
 using System.Collections.Generic;
