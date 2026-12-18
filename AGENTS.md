@@ -13,6 +13,16 @@ Preserve the engine API and host contract described in [docs/API.md](docs/API.md
 Check compatibility with existing indexes when changing storage or persisted
 state. See [CONTRIBUTING.md](CONTRIBUTING.md) for validation and release guidance.
 
+## Task-specific guidance
+
+Before planning or editing, read the files that match the task. For work
+that spans multiple rows, read every applicable file. Before editing agent
+guidance, inspect all the topic files. All files are local to this checkout.
+
+- [Issue label policy](#organization-wide-github-issue-label-colors) for creating or labeling issues.
+- [Language validation](docs/agent-guidance/language-validation.md) for Adding or reviewing support for a programming language.
+- [Releases](docs/agent-guidance/releases.md) for Versioning, publishing, changelogs, or announcements.
+
 ## CLI work belongs in tokensave-cli
 
 The [TokenSave CLI](https://github.com/tokensave-dev/tokensave-cli) consumes
@@ -104,11 +114,58 @@ from a stale or missing index.
   boundary. tokensave-cli's and tokensave-mcp's `AGENTS.md` carry the
   reverse rule.
 
+<!-- BEGIN tokensave-org agent policy -->
 
-## Task-specific guidance (mandatory when applicable)
+## TokenSave organization policies
 
-Before planning or editing, read the relevant files below in full. Read all applicable files for cross-cutting tasks. These files are normative continuations of this AGENTS.md, not optional reference material. Paths in them are relative to the repository root. Do not rely on automatic discovery. Before changing agent guidance, inspect all of these files and preserve their rules. For unfamiliar tasks, read the architecture and testing guidance when present.
+Keep these policies locally available in each participating repository.
+Apply repository-specific rules alongside these shared rules. When both
+cover the same operation, follow the stricter rule. If they cannot both be
+followed, ask the maintainer to resolve the conflict before acting.
 
-- [AGENTS-releases.md](AGENTS-releases.md): Version bumps, publishing, changelogs or announcements — Releases are published to crates.io only; Announcing changes.
-- [AGENTS-architecture.md](AGENTS-architecture.md): Architecture, implementation planning or language support — New languages are validated in tokensave-benchmarks.
-- [AGENTS-github.md](AGENTS-github.md): Issue, label, pull request or merge-related work — Organization-wide GitHub issue label colors.
+### Repository ownership
+
+- The engine and its public API belong in `tokensave-core`. The shared MCP
+  server and hook behavior belong in `tokensave-mcp`. The CLI and standalone
+  integrations belong in `tokensave-cli` and `tokensave-plugins`, respectively.
+- Benchmarks and recorded measurements belong in `tokensave-benchmarks`.
+  Follow the repository's rules for cross-repository issues, releases, and
+  upstream dependencies.
+
+### Contribution workflow
+
+- Keep changes focused, use Conventional Commits, and follow the destination
+  repository's branch, pull request, and release rules.
+- Review existing issues and changes before opening new ones. Record relevant
+  checks and their results in the pull request.
+
+### Organization-wide GitHub issue label colors
+
+When creating, applying or maintaining issue labels in any `tokensave-dev`
+repository, use the same label names and colors throughout the organization.
+
+| Canonical label | Color (hex) | Meaning |
+| --- | --- | --- |
+| `P0-critical` | `#8B0000` | Critical, release-blocking or urgent |
+| `P1-high` | `#B60205` | High priority |
+| `P2-medium` | `#FBCA04` | Medium priority |
+| `P3-low` | `#0E8A16` | Low priority |
+| `pending-verification` | `#BFD4F2` | Awaiting reporter feedback or reproduction |
+
+- Apply one canonical priority label to each open issue based on evidence,
+  impact and urgency. Keep type and topic labels (such as `bug`,
+  `enhancement`, `performance`, `database` and `testing`) separate.
+- Check existing label names and hex colors before applying or creating them.
+  If a shared label is missing, create it with its standardized color instead
+  of allowing GitHub to create a gray label implicitly. If its color differs,
+  correct the existing label in place; preserve descriptions and assignments.
+- Treat `P0` and `priority: medium` as legacy names: if present, use the matching
+  P0 and P2 colors respectively. Prefer the canonical names for new work.
+- For other shared labels, match the existing `tokensave-cli` label of the
+  same name. Preserve repository-specific labels, existing issue status and
+  unrelated metadata. Never delete or rename labels solely to change a color.
+- If the integration cannot edit label definitions, report the discrepancy
+  and request an authorized GitHub CLI/API or UI action rather than marking it
+  as fixed.
+
+<!-- END tokensave-org agent policy -->

@@ -1,6 +1,6 @@
-# TokenSave core — architecture guidance
+# Language validation
 
-Read with [AGENTS.md](AGENTS.md). All rules below remain mandatory within their scope.
+Read with the [repository guidance](../../AGENTS.md). Apply every section relevant to the task. Paths shown in code and commands are relative to the repository root.
 
 ## New languages are validated in tokensave-benchmarks
 
@@ -29,4 +29,3 @@ before the pull request is merged.
   any failures. Do not merge a new language with a failing or unrun
   benchmark; if the benchmark cannot run, say why in the pull request and
   ask the maintainer.
-
