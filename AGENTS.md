@@ -82,48 +82,6 @@ layering is one-way: this crate, then tokensave-mcp, then its hosts.
   tokensave-cli issue, as above. tokensave-mcp's `AGENTS.md` carries the
   reverse rule.
 
-## Releases are published to crates.io only
-
-crates.io is the single source of truth for tokensave-core releases.
-
-- Publish a release only with `cargo publish`, from a commit merged to
-  `main`, after the version bump has landed through a pull request.
-- Do not publish binaries, archives, `.crate` files or other release assets
-  on GitHub, and do not add workflows that build or upload them. A git tag
-  `v<version>` may mark the published commit, but a GitHub release must not
-  carry downloadable artifacts.
-- Consumers, including tokensave-mcp and the CLI, depend on the exact
-  crates.io version, never on a GitHub download, git revision or path,
-  except for a temporary `[patch.crates-io]` in an unmerged pull request.
-
-## New languages are validated in tokensave-benchmarks
-
-Unit tests on small snippets do not show that a new grammar works on real
-code. When a change adds a language (a new tree-sitter grammar, vendored or
-from tokensave-large-treesitters, and its extractor), check it end to end
-with [tokensave-benchmarks](https://github.com/tokensave-dev/tokensave-benchmarks)
-before the pull request is merged.
-
-- Build the benchmark runner against the branch with a local, uncommitted
-  `[patch.crates-io]` that points `tokensave-core` at your checkout, using
-  the feature tier (`lite`, `medium` or `full`) the new `lang-*` feature
-  belongs to.
-- Index at least one real, public repository written mainly in the new
-  language, pinned to a tag or commit, and run the index and retrieval
-  benchmarks on it. Run the MCP probe matrix (`scripts/mcp_probe`) on the
-  same repository. Indexing must finish without extraction errors, worker
-  crashes or timeouts, and search, context, callers and callees must return
-  symbols of the new language.
-- Open a pull request in tokensave-benchmarks that adds the repository to
-  the probe corpus (`scripts/mcp_probe/repos.toml`, with probe inputs under
-  `tools/` where useful), so later changes keep exercising the language.
-  Link it from this repository's pull request.
-- Report the results in this repository's pull request: the repository and
-  commit used, the feature tier, file, node and edge counts, index time and
-  any failures. Do not merge a new language with a failing or unrun
-  benchmark; if the benchmark cannot run, say why in the pull request and
-  ask the maintainer.
-
 ## Work on tokensave-cli and tokensave-mcp from their own checkouts
 
 When a task moves to tokensave-cli or tokensave-mcp and TokenSave is
@@ -146,60 +104,11 @@ from a stale or missing index.
   boundary. tokensave-cli's and tokensave-mcp's `AGENTS.md` carry the
   reverse rule.
 
-## Announcing changes
 
-When a change in this repository is worth announcing, make sure it reaches the
-blog on [tokensave.dev](https://tokensave.dev/blog/).
+## Task-specific guidance (mandatory when applicable)
 
-**Worth announcing:** a release (stable or release candidate); a new
-user-visible feature, command, MCP tool, supported language or agent
-integration; a breaking change, deprecation or removal; a security fix; a
-notable performance or benchmark result. **Not worth announcing:** refactors,
-CI and build changes, dependency bumps, internal tests, typo fixes.
+Before planning or editing, read the relevant files below in full. Read all applicable files for cross-cutting tasks. These files are normative continuations of this AGENTS.md, not optional reference material. Paths in them are relative to the repository root. Do not rely on automatic discovery. Before changing agent guidance, inspect all of these files and preserve their rules. For unfamiliar tasks, read the architecture and testing guidance when present.
 
-1. **Open an issue in the website repository**,
-   [tokensave-dev/tokensave-dev.github.io](https://github.com/tokensave-dev/tokensave-dev.github.io),
-   labelled `blog` and titled `Blog post: <topic>`. Check for an existing one
-   first (`gh issue list -R tokensave-dev/tokensave-dev.github.io --label blog`) and
-   add a comment to it instead of opening a duplicate. In the body, say what
-   changed, why it matters to users, the versions involved, whether it is
-   released yet, and link the pull requests, releases and docs pages.
-2. **If the change affects the technical documentation**, also open an issue in
-   [tokensave-dev/tokensave-docs](https://github.com/tokensave-dev/tokensave-docs)
-   that lists the pages to update.
-3. **Write the blog post**: open a pull request in the website repository that adds
-   `src/content/blog/<slug>.md` and closes the issue. Follow the "Blog posts"
-   section of that repository's `AGENTS.md`.
-
-Announce only what is merged or released. For work that has not shipped yet,
-open the issue now (step 1) and write the post (step 3) when it ships. Open
-the issue when you open the pull request for the change, and link the two.
-
-## Organization-wide GitHub issue label colors
-
-When creating, applying or maintaining issue labels in any `tokensave-dev`
-repository, use the same label names and colors throughout the organization.
-
-| Canonical label | Color (hex) | Meaning |
-| --- | --- | --- |
-| `P0-critical` | `#8B0000` | Critical, release-blocking or urgent |
-| `P1-high` | `#B60205` | High priority |
-| `P2-medium` | `#FBCA04` | Medium priority |
-| `P3-low` | `#0E8A16` | Low priority |
-| `pending-verification` | `#BFD4F2` | Awaiting reporter feedback or reproduction |
-
-- Apply one canonical priority label to each open issue based on evidence,
-  impact and urgency. Keep type and topic labels (such as `bug`,
-  `enhancement`, `performance`, `database` and `testing`) separate.
-- Check existing label names and hex colors before applying or creating them.
-  If a shared label is missing, create it with its standardized color instead
-  of allowing GitHub to create a gray label implicitly. If its color differs,
-  correct the existing label in place; preserve descriptions and assignments.
-- Treat `P0` and `priority: medium` as legacy names: if present, use the matching
-  P0 and P2 colors respectively. Prefer the canonical names for new work.
-- For other shared labels, match the existing `tokensave-cli` label of the
-  same name. Preserve repository-specific labels, existing issue status and
-  unrelated metadata. Never delete or rename labels solely to change a color.
-- If the integration cannot edit label definitions, report the discrepancy
-  and request an authorized GitHub CLI/API or UI action rather than marking it
-  as fixed.
+- [AGENTS-releases.md](AGENTS-releases.md): Version bumps, publishing, changelogs or announcements — Releases are published to crates.io only; Announcing changes.
+- [AGENTS-architecture.md](AGENTS-architecture.md): Architecture, implementation planning or language support — New languages are validated in tokensave-benchmarks.
+- [AGENTS-github.md](AGENTS-github.md): Issue, label, pull request or merge-related work — Organization-wide GitHub issue label colors.
