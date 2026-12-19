@@ -68,6 +68,7 @@ pub mod grep_annotate;
 pub mod hardware;
 pub mod host;
 pub mod integrity;
+pub mod issues;
 pub mod language_detection;
 pub mod memory;
 pub mod memstats;

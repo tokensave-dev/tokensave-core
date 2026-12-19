@@ -66,19 +66,46 @@ async fn main() -> tokensave_core::errors::Result<()> {
 | `tokensave::{BranchRuntime, BranchLease}`, `branch`, `branch_meta`, `worktree` | Multi-branch indexes and git worktree detection. |
 | `context::{ContextBuilder, format_context_as_markdown, format_context_as_json}` | Context assembly and rendering. |
 | `graph::{GraphTraverser, ...}` | Lower-level graph algorithms. |
-| `db::Database`, `db::compatibility::preflight` | Storage; every new open path must run the preflight first. |
+| `db::Database`, `db::compatibility::preflight` | Graph storage. Every new graph database open path must run the preflight first. |
+| `issues::{IssueArchive, IssueProvider, IssueWriter}` | Local issue storage and tracker adapter contracts. See below. |
 | `config::{load_config, save_config, get_tokensave_dir, TokenSaveConfig}` | Project configuration and state layout. |
 | `user_config::UserConfig` | Machine settings (`~/.tokensave`); `#[non_exhaustive]`, build with `load()`/`default()`. |
 | `host::{set_version, version, is_beta, home_dir, bump_kind, is_newer_version}` | Host identity and version policy. |
 | `profile::{Profiler, set_flush_hook, ...}` | Opt-in profiling; the engine never touches the network. |
 | `cancel` | Process-wide cancellation flag polled by long operations. |
-| `errors::{TokenSaveError, Result}` | Error type for every fallible call. |
+| `errors::{TokenSaveError, Result}` | Engine errors. |
 | `search_fallback::SearchFallback` | Agent-independent native-search fallback policy for hooks, the MCP server and plugins: one-shot per-query grants, bounded retries, circuit breaker with automatic recovery (#1258). See below. |
 
 Everything else is public because the CLI's MCP layer uses it, not because it
 is a stable contract: `extraction::*` internals, `resolution::*`,
 `db::queries`, `redundancy::tokenize`, `cpu::CpuUsage::run`, and the
 `#[doc(hidden)]` `debug_log`.
+
+## Local issue storage
+
+Open `IssueArchive` with an existing project state directory. The archive uses
+its own versioned `issues.db`. Open it with `open_read_only` to use `get` and
+`recent` offline. Issues are keyed by provider, project scope, and stable
+external ID. Set the project scope to a stable key that includes the tracker
+instance, remote project, and any filters that change the imported set.
+
+A host implements `IssueProvider::fetch_page` and calls `sync_next_page` for one
+page at a time. Each commit includes issue changes and the checkpoint. While
+the committed checkpoint has a page token, call again to continue the sync.
+The final page clears the token and replaces the incremental cursor. If a
+provider or database call fails, retry from the stored checkpoint. If another
+caller commits first, the archive returns `StaleCheckpoint` and the next call
+fetches using the current checkpoint.
+
+Adapters report confirmed deletions in `deleted_ids`. An issue omitted from a
+page remains in the archive. Older upserts for an existing issue are ignored.
+Adapters handle expiry of their continuation tokens, for example by restarting
+the fetch from the last completed incremental cursor. Store credentials in the
+host and keep them out of scope keys, cursor values, and page tokens.
+
+Hosts can enable remote mutations through the optional `IssueWriter` contract
+after authorizing writes. Archive sync only calls the read provider. The next
+import can bring the authoritative remote issue into the archive.
 
 ## Checkout index lifecycle
 
