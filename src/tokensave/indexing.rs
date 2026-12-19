@@ -5,6 +5,7 @@ use crate::debug_log::{event, Level};
 use crate::profile::{IndexPhase, ResolvePhase, SyncPhase};
 
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
+const RESOLUTION_PENDING_METADATA: &str = "resolution_pending";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
@@ -970,8 +971,8 @@ impl TokenSave {
 
         // 6. Sort by PK order + dedup edges
         all_nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        // Provenance last, so the duplicate `dedup_by` keeps is the one with
-        // the strongest `resolved_by` (#544).
+        // Keep the strongest resolution provenance and, if present, one
+        // direct copy so the edge upsert can record both contributions.
         all_edges.sort_unstable_by(|a, b| {
             (
                 &a.source,
@@ -988,14 +989,23 @@ impl TokenSave {
                     b.provenance_key(),
                 ))
         });
+        let mut overlapping_edges = 0;
         all_edges.dedup_by(|a, b| {
-            a.source == b.source && a.target == b.target && a.kind == b.kind && a.line == b.line
+            let same_edge = a.source == b.source
+                && a.target == b.target
+                && a.kind == b.kind
+                && a.line == b.line;
+            if same_edge && a.resolved_by.is_some() != b.resolved_by.is_some() {
+                overlapping_edges += 1;
+                return false;
+            }
+            same_edge
         });
         // Artifacts contribute a `files` row and nothing else — no nodes, no
         // edges, no body documents (#323).
         file_records.extend(self.artifact_file_records(&artifact_files)?);
         file_records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let total_edges = all_edges.len();
+        let total_edges = all_edges.len() - overlapping_edges;
 
         // 7. Bulk-insert via prepared statements (zero SQL re-parsing)
         let phase_start = Instant::now();
@@ -1085,6 +1095,9 @@ impl TokenSave {
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
+            .await?;
+        self.db
+            .set_metadata(RESOLUTION_PENDING_METADATA, "0")
             .await?;
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
@@ -1177,6 +1190,14 @@ impl TokenSave {
             self.sync().await?;
             return Ok(false);
         }
+        if self.resolution_pending().await? {
+            let Ok(lock) = try_acquire_sync_lock(&self.project_root) else {
+                return Ok(true);
+            };
+            self.sync_with_lock(lock, |_, _, _| {}, |_| {}, false)
+                .await?;
+            return Ok(false);
+        }
         if stale_files.is_empty() {
             return Ok(false);
         }
@@ -1245,9 +1266,11 @@ impl TokenSave {
         touched: &TouchedSet,
         incremental: bool,
     ) -> Result<StreamedResolution> {
-        let stale_sites = self
-            .clear_stale_gdscript_sites(touched, incremental)
-            .await?;
+        let stale_sites = if incremental {
+            self.clear_stale_gdscript_sites(touched).await?
+        } else {
+            HashSet::new()
+        };
         let touched = incremental.then_some(touched);
         let mut cursor = 0i64;
         let mut resolved: Vec<ResolvedRef> = Vec::new();
@@ -1303,15 +1326,13 @@ impl TokenSave {
             // with it — a same-named sibling can hold a different target whose
             // edge would otherwise be deleted and never rewritten (#630).
             // Same pairing as the GDScript site path above (#597).
-            let mut sites: Vec<(String, u32)> = refs
-                .iter()
-                .map(|r| (r.from_node_id.clone(), r.line))
-                .collect();
-            sites.sort_unstable();
-            sites.dedup();
-            // A full pass re-attempts every reference anyway, so the site
-            // pairing is only needed (and only pays for) an incremental pass.
             if touched.is_some() {
+                let mut sites: Vec<(String, u32)> = refs
+                    .iter()
+                    .map(|r| (r.from_node_id.clone(), r.line))
+                    .collect();
+                sites.sort_unstable();
+                sites.dedup();
                 let members = self.db.get_unresolved_refs_at_sites(&sites).await?;
                 append_missing_site_refs(&mut refs, members);
             }
@@ -1320,21 +1341,17 @@ impl TokenSave {
                 span.finish();
             }
             attempted += refs.len();
-            // Only the references actually re-resolved may have their ambiguity
-            // records replaced — see `write_ambiguities`. Not collected for a
-            // full pass, where the file-scoped delete already covers every
-            // reference and this vector would be the whole table.
+            crate::cancel::check("resolve")?;
             if touched.is_some() {
                 attempted_refs.extend(refs.iter().map(AmbiguityRefKey::from));
+                let mut invalidate_span = crate::profile::span(ResolvePhase::Invalidate);
+                let (keys, deleted) = self
+                    .db
+                    .delete_resolved_edges_for_refs_counted(&refs)
+                    .await?;
+                invalidate_span.add_rows(keys, deleted);
+                invalidate_span.finish();
             }
-            crate::cancel::check("resolve")?;
-            let mut invalidate_span = crate::profile::span(ResolvePhase::Invalidate);
-            let (keys, deleted) = self
-                .db
-                .delete_resolved_edges_for_refs_counted(&refs)
-                .await?;
-            invalidate_span.add_rows(keys, deleted);
-            invalidate_span.finish();
             let mut match_span = crate::profile::span(ResolvePhase::Match);
             let (batch_resolved, batch_ambiguous) =
                 self.cpu_usage().run(|| resolver.resolve_batch(&refs))?;
@@ -1378,7 +1395,6 @@ impl TokenSave {
     async fn clear_stale_gdscript_sites(
         &self,
         touched: &TouchedSet,
-        incremental: bool,
     ) -> Result<HashSet<(String, u32, String)>> {
         let sites: HashSet<(String, u32, String)> = self
             .db
@@ -1386,9 +1402,7 @@ impl TokenSave {
             .await?
             .into_iter()
             .filter(|uref| !touched.files().contains(&uref.file_path))
-            .filter(|uref| {
-                !incremental || touched.needs_resolve(&uref.file_path, &uref.reference_name)
-            })
+            .filter(|uref| touched.needs_resolve(&uref.file_path, &uref.reference_name))
             .map(|uref| {
                 let name = crate::resolution::simple_ref_name(&uref.reference_name).to_string();
                 (uref.from_node_id, uref.line, name)
@@ -1404,30 +1418,56 @@ impl TokenSave {
         Ok(sites)
     }
 
-    /// Writes the ambiguity records at the granularity this pass earns
-    /// (#484 phase 3).
-    ///
-    /// A full pass re-resolved every reference in every file, so it clears by
-    /// file and rewrites. An incremental pass re-resolved a *subset* of some
-    /// files' references, so clearing by file would delete the records of the
-    /// references it never looked at — the `area` ambiguity in an untouched
-    /// caller that `tests/incremental_resolution_test.rs` watches for. It
-    /// clears by reference instead.
-    async fn write_ambiguities(
+    async fn persist_sync_resolution(
         &self,
+        resolver: &ReferenceResolver<'_>,
         resolution: &StreamedResolution,
         incremental: bool,
     ) -> Result<()> {
-        if incremental {
-            self.db
-                .replace_ambiguous_calls_for_refs(&resolution.attempted_refs, &resolution.ambiguous)
-                .await
-        } else {
-            let files = self.scan_files();
-            self.db
-                .replace_ambiguous_calls(&files, &resolution.ambiguous)
-                .await
+        let edges = resolver.create_edges(&resolution.resolved);
+        if !incremental {
+            return self
+                .db
+                .replace_full_resolution(&edges, &resolution.ambiguous)
+                .await;
         }
+
+        // Incremental passes refresh only the references they re-attempted.
+        let mut ambiguity_span = crate::profile::span(ResolvePhase::AmbiguityWrite);
+        self.db
+            .replace_ambiguous_calls_for_refs(&resolution.attempted_refs, &resolution.ambiguous)
+            .await?;
+        ambiguity_span.add_rows(0, resolution.ambiguous.len() as u64);
+        ambiguity_span.finish();
+
+        let mut edge_span = crate::profile::span(ResolvePhase::EdgeInsert);
+        if !edges.is_empty() {
+            self.db.insert_edges(&edges).await?;
+        }
+        edge_span.add_rows(0, edges.len() as u64);
+        edge_span.finish();
+        if !edges.is_empty() {
+            let mut variant_span = crate::profile::span(ResolvePhase::VariantPropagation);
+            let variant_edges = self.propagate_variant_edges_bounded().await;
+            crate::memstats::record("sync:variants");
+            if !variant_edges.is_empty() {
+                self.db.insert_edges(&variant_edges).await?;
+            }
+            variant_span.add_rows(0, variant_edges.len() as u64);
+            variant_span.finish();
+        }
+        Ok(())
+    }
+
+    /// File hashes can be committed before reference resolution publishes.
+    /// A retry must resolve those references even when every hash is current.
+    async fn resolution_pending(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .get_metadata(RESOLUTION_PENDING_METADATA)
+            .await?
+            .as_deref()
+            == Some("1"))
     }
 
     /// Re-propagate build-variant call edges without a whole-graph load (#481).
@@ -1480,14 +1520,14 @@ impl TokenSave {
         stale_files: &[String],
         policy: SyncLockWaitPolicy,
     ) -> Result<RefreshOutcome> {
-        if self.dispatch_changed().await? {
+        if self.dispatch_changed().await? || self.resolution_pending().await? {
             return match acquire_sync_lock_bounded(&self.project_root, policy).await? {
                 SyncLockWait::TimedOut { holder_pid } => {
                     Ok(RefreshOutcome::LockTimedOut { holder_pid })
                 }
                 SyncLockWait::Acquired { guard, .. } => {
-                    // A peer may have applied the new dispatch while we waited.
-                    if !self.dispatch_changed().await? {
+                    // A peer may have refreshed the index while we waited.
+                    if !self.dispatch_changed().await? && !self.resolution_pending().await? {
                         return Ok(RefreshOutcome::PeerRefreshed);
                     }
                     self.sync_with_lock(guard, |_, _, _| {}, |_| {}, true)
@@ -1558,6 +1598,7 @@ impl TokenSave {
         use crate::sync as sync_mod;
 
         self.ensure_current_checkout()?;
+        let retry_resolution = self.resolution_pending().await?;
         // This path mutates the graph like a full sync, so it gets the same
         // crash contract: the sentinel is cleared only on the single success
         // exit below, and an interrupted pass is recovered on the next open
@@ -1573,6 +1614,12 @@ impl TokenSave {
         // in case a future internal caller skips the wrappers. The DB's
         // canonical form is forward-slash (#87).
         let file_paths = normalize_rel_paths(file_paths);
+        let mark_resolution_pending = !file_paths.is_empty() || retry_resolution;
+        if mark_resolution_pending && !retry_resolution {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "1")
+                .await?;
+        }
         let mut ruby_changed = file_paths.iter().any(|path| is_ruby_source(path));
         let mut reopening_changed = file_paths.iter().any(|path| is_reopening_source(path));
         // A header changes the reopening table when it declared Objective-C
@@ -1687,6 +1734,7 @@ impl TokenSave {
         // Phase 1: insert all nodes (and metadata) so cross-file edges
         // can reference them. Edges are queued for phase 2 (#58).
         let mut queued_edges: Vec<Edge> = Vec::new();
+        let mut file_records = Vec::new();
         let mut body_documents = Vec::new();
         // Which files and names this sync touched, so resolution can skip the
         // references it provably cannot have changed (#484). The deleted half
@@ -1716,7 +1764,7 @@ impl TokenSave {
                     .await?;
             }
 
-            let file_record = FileRecord {
+            file_records.push(FileRecord {
                 path: file_path,
                 content_hash: hash,
                 size,
@@ -1724,8 +1772,7 @@ impl TokenSave {
                 indexed_at: current_timestamp(),
                 node_count: result.nodes.len() as u32,
                 kind: FileKind::Code,
-            };
-            self.db.upsert_file(&file_record).await?;
+            });
         }
         self.db
             .insert_executable_body_documents(&body_documents)
@@ -1737,11 +1784,15 @@ impl TokenSave {
         if !queued_edges.is_empty() {
             self.db.insert_edges(&queued_edges).await?;
         }
+        // A retry can trust the hash only after the extracted graph is written.
+        for record in &file_records {
+            self.db.upsert_file(record).await?;
+        }
 
         crate::cancel::check_partial("sync")?;
 
         // Resolve references for any new/changed unresolved refs
-        if !file_paths.is_empty() || touched.name_count() > 0 {
+        if retry_resolution || !file_paths.is_empty() || touched.name_count() > 0 {
             // #253: `from_nodes` borrows rather than clones. #306: the load
             // drops `docstring` and `signature`, which resolution never
             // reads and which are unbounded TEXT — a const's whole
@@ -1752,50 +1803,29 @@ impl TokenSave {
             // redesign.
             // Samples are taken after the work they name; see the sibling
             // site for why that matters (#409).
-            let all_nodes = self
-                .db
-                .get_all_nodes_for_resolution()
-                .await
-                .unwrap_or_default();
+            let all_nodes = self.db.get_all_nodes_for_resolution().await?;
             crate::memstats::set_graph_nodes(all_nodes.len() as u64);
             crate::memstats::record("sync:resolve:load_nodes");
             let resolver = ReferenceResolver::from_nodes(&all_nodes);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
-            let incremental = incremental_resolution_enabled();
+            let incremental = !retry_resolution && incremental_resolution_enabled();
             let resolution = self
                 .resolve_all_streamed(&resolver, &touched, incremental)
                 .await?;
-            let resolved_refs = &resolution.resolved;
             crate::memstats::record("sync:resolve:refs");
-            if resolution.attempted > 0 {
-                // The sync's peak lives between `resolve:done` and `sync:done`,
-                // and with no sample in that window it was attributed to
-                // whichever sample came next — which is why #409 was argued
-                // from `size_of` arithmetic rather than from RSS.
-                crate::memstats::record("sync:resolve:refs");
-                // See the full-index site: ambiguities are kept, not dropped.
-                self.write_ambiguities(&resolution, incremental).await?;
-                let edges = resolver.create_edges(resolved_refs);
-                if !edges.is_empty() {
-                    self.db.insert_edges(&edges).await?;
-                    // Re-propagate build-variant call edges now that new call
-                    // edges exist (#141), from the two bounded queries rather
-                    // than the whole graph (#481).
-                    let variant_edges = self.propagate_variant_edges_bounded().await;
-                    crate::memstats::record("sync:variants");
-                    if !variant_edges.is_empty() {
-                        self.db.insert_edges(&variant_edges).await?;
-                    }
-                }
+            if !incremental || resolution.attempted > 0 {
+                self.persist_sync_resolution(&resolver, &resolution, incremental)
+                    .await?;
             }
         }
 
-        if ruby_changed || reopening_changed {
+        if retry_resolution || ruby_changed || reopening_changed {
             self.db.rebuild_reopenings().await?;
         }
-        self.rebuild_rails_routes_best_effort(ruby_changed).await;
+        self.rebuild_rails_routes_best_effort(retry_resolution || ruby_changed)
+            .await;
         self.db.rebuild_trait_dispatch_callers().await?;
         self.db
             .set_metadata("last_sync_at", &current_timestamp().to_string())
@@ -1808,6 +1838,11 @@ impl TokenSave {
             )
             .await?;
 
+        if mark_resolution_pending {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+                .await?;
+        }
         clear_dirty_sentinel(&self.project_root, &self.dirty_database_name());
         crate::memstats::record("sync:done");
         Ok(())
@@ -1916,6 +1951,7 @@ impl TokenSave {
         self.ensure_current_checkout()?;
         self.validate_manifest()?;
         let dispatch_revision = self.dispatch_revision();
+        let retry_resolution = self.resolution_pending().await?;
         write_dirty_sentinel(&self.project_root, &self.dirty_database_name());
         let start = Instant::now();
         // Profiling (#754): see `index_all_with_progress_verbose`.
@@ -2234,6 +2270,14 @@ impl TokenSave {
             reopening_changed |= self.db.file_declares_objc_parts(path).await?;
         }
 
+        let mark_resolution_pending =
+            !removed.is_empty() || !stale.is_empty() || !new_files.is_empty() || retry_resolution;
+        if mark_resolution_pending && !retry_resolution {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "1")
+                .await?;
+        }
+
         // Remove deleted files
         for path in &removed {
             on_progress(0, 0, &format!("removing {path}"));
@@ -2304,6 +2348,7 @@ impl TokenSave {
         let mut total_nodes = 0usize;
         let mut total_edges = 0usize;
         let mut queued_edges: Vec<Edge> = Vec::new();
+        let mut file_records = Vec::with_capacity(total);
         let mut body_documents = Vec::new();
         for (idx, (file_path, result, hash, size, mtime)) in
             sync_extractions.into_iter().enumerate()
@@ -2342,7 +2387,7 @@ impl TokenSave {
                     .await?;
             }
 
-            let file_record = FileRecord {
+            file_records.push(FileRecord {
                 path: file_path,
                 content_hash: hash,
                 size,
@@ -2350,8 +2395,7 @@ impl TokenSave {
                 indexed_at: current_timestamp(),
                 node_count: result.nodes.len() as u32,
                 kind: FileKind::Code,
-            };
-            self.db.upsert_file(&file_record).await?;
+            });
         }
         self.db
             .insert_executable_body_documents(&body_documents)
@@ -2360,6 +2404,9 @@ impl TokenSave {
         // Phase 2: insert all queued edges now that every node is present.
         if !queued_edges.is_empty() {
             self.db.insert_edges(&queued_edges).await?;
+        }
+        for record in &file_records {
+            self.db.upsert_file(record).await?;
         }
         extract_span.finish();
 
@@ -2377,7 +2424,7 @@ impl TokenSave {
         // This must run after all files are indexed so cross-file references
         // can find their targets. A deletion alone can also remove an
         // ambiguity and make a reference in an unchanged file resolvable.
-        if !to_index.is_empty() || touched.name_count() > 0 {
+        if retry_resolution || !to_index.is_empty() || touched.name_count() > 0 {
             on_progress(0, 0, "resolving references");
             let phase_start = Instant::now();
             let resolve_span = crate::profile::span(SyncPhase::Resolve);
@@ -2386,10 +2433,10 @@ impl TokenSave {
             // previous step under the next step's name — which is how the
             // whole-graph node load came to be blamed for 73 MiB that
             // belonged to the reference load (#409).
-            let pending_refs = self.db.count_unresolved_refs().await.unwrap_or(0);
+            let pending_refs = self.db.count_unresolved_refs().await?;
             let mut attempted_refs = 0usize;
-            if pending_refs > 0 {
-                let incremental = incremental_resolution_enabled();
+            let incremental = !retry_resolution && incremental_resolution_enabled();
+            if pending_refs > 0 || !incremental {
                 let mut pass_span = crate::profile::span(if incremental {
                     ResolvePhase::PassIncremental
                 } else {
@@ -2401,11 +2448,7 @@ impl TokenSave {
                 // peak is the node count itself — see the sibling site in
                 // the incremental path for why it cannot be chunked.
                 let mut load_span = crate::profile::span(ResolvePhase::NodeLoad);
-                let all_nodes = self
-                    .db
-                    .get_all_nodes_for_resolution()
-                    .await
-                    .unwrap_or_default();
+                let all_nodes = self.db.get_all_nodes_for_resolution().await?;
                 load_span.add_rows(all_nodes.len() as u64, 0);
                 load_span.finish();
                 crate::memstats::set_graph_nodes(all_nodes.len() as u64);
@@ -2422,39 +2465,10 @@ impl TokenSave {
                     .await?;
                 attempted_refs = resolution.attempted;
                 debug_assert!(resolution.attempted <= resolution.total);
-                let resolved_refs = &resolution.resolved;
                 crate::memstats::record("sync:resolve:refs");
-                // The sync's peak lives between `resolve:done` and `sync:done`,
-                // and with no sample in that window it was attributed to
-                // whichever sample came next — which is why #409 was argued
-                // from `size_of` arithmetic rather than from RSS.
-                crate::memstats::record("sync:resolve:refs");
-                // See the full-index site: ambiguities are kept, not dropped.
-                let mut ambiguity_span = crate::profile::span(ResolvePhase::AmbiguityWrite);
-                self.write_ambiguities(&resolution, incremental).await?;
-                ambiguity_span.add_rows(0, resolution.ambiguous.len() as u64);
-                ambiguity_span.finish();
-                let mut edge_span = crate::profile::span(ResolvePhase::EdgeInsert);
-                let edges = resolver.create_edges(resolved_refs);
-                if !edges.is_empty() {
-                    self.db.insert_edges(&edges).await?;
-                }
-                edge_span.add_rows(0, edges.len() as u64);
-                edge_span.finish();
-                if !edges.is_empty() {
-                    // Propagate call edges across build-config variants (#141),
-                    // from the two bounded queries rather than the whole graph
-                    // (#481).
-                    let mut variant_span = crate::profile::span(ResolvePhase::VariantPropagation);
-                    let variant_edges = self.propagate_variant_edges_bounded().await;
-                    crate::memstats::record("sync:variants");
-                    if !variant_edges.is_empty() {
-                        self.db.insert_edges(&variant_edges).await?;
-                    }
-                    variant_span.add_rows(0, variant_edges.len() as u64);
-                    variant_span.finish();
-                }
-                pass_span.add_rows(attempted_refs as u64, resolved_refs.len() as u64);
+                self.persist_sync_resolution(&resolver, &resolution, incremental)
+                    .await?;
+                pass_span.add_rows(attempted_refs as u64, resolution.resolved.len() as u64);
                 pass_span.finish();
             }
             // Reports what was re-attempted against what the table holds, so
@@ -2468,14 +2482,15 @@ impl TokenSave {
         }
 
         let edge_span = crate::profile::span(SyncPhase::EdgeBuild);
-        if ruby_changed || reopening_changed {
+        if retry_resolution || ruby_changed || reopening_changed {
             self.db.rebuild_reopenings().await?;
         }
         self.rebuild_rails_routes_best_effort(
-            removed
-                .iter()
-                .chain(to_index.iter())
-                .any(|path| is_ruby_source(path)),
+            retry_resolution
+                || removed
+                    .iter()
+                    .chain(to_index.iter())
+                    .any(|path| is_ruby_source(path)),
         )
         .await;
         self.db.rebuild_trait_dispatch_callers().await?;
@@ -2515,6 +2530,11 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        if mark_resolution_pending {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+                .await?;
+        }
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
             crate::profile::record_run(
@@ -3495,6 +3515,7 @@ impl TokenSave {
     /// file's symbols with no callers, and a later `sync` saw the new hash and
     /// never brought them back (the cause #633 fixed for `tokensave_rename`).
     pub(crate) async fn reindex_file(&self, file_path: &str) -> Result<()> {
+        let _lock = try_acquire_sync_lock(&self.project_root)?;
         self.sync_single_files(&[file_path.to_string()]).await
     }
 

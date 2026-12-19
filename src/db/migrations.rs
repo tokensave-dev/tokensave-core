@@ -15,7 +15,16 @@ use crate::errors::{Result, TokenSaveError};
 
 /// The highest migration version defined in this file. Bump this and add a
 /// new entry to `run_migration` whenever the schema changes.
-const LATEST_VERSION: u32 = 20;
+const LATEST_VERSION: u32 = 21;
+
+const DIRECT_EDGE_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_edges_also_direct ON edges(id) WHERE also_direct = 1;";
+
+/// Upgrades from v20 only add storage for future overlapping edge writes.
+/// Keep the indexed graph, including independently inserted edges, in place.
+pub(crate) fn requires_reindex(previous_version: u32) -> bool {
+    previous_version < 20
+}
 
 /// Schema for the ambiguity record added in v17 (#412). Used by both
 /// `migrate_v17` and the fresh-schema path, which never replays migrations.
@@ -183,6 +192,7 @@ pub async fn create_schema(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL,
             line INTEGER,
             resolved_by INTEGER,
+            also_direct INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (source) REFERENCES nodes(id) ON DELETE CASCADE,
             FOREIGN KEY (target) REFERENCES nodes(id) ON DELETE CASCADE
         );
@@ -381,6 +391,7 @@ pub async fn create_schema(conn: &Connection) -> Result<()> {
             message: format!("failed to create ambiguous_calls: {e}"),
             operation: "create_schema".to_string(),
         })?;
+    conn.execute_batch(DIRECT_EDGE_INDEX_SQL).await?;
 
     set_version(conn, LATEST_VERSION).await?;
     Ok(())
@@ -393,10 +404,14 @@ pub async fn create_schema(conn: &Connection) -> Result<()> {
 /// is bumped inside the same transaction.
 /// Returns `true` if any migrations were applied, `false` if already up-to-date.
 pub async fn migrate(conn: &Connection) -> Result<bool> {
+    Ok(migrate_from(conn).await?.is_some())
+}
+
+pub(super) async fn migrate_from(conn: &Connection) -> Result<Option<u32>> {
     let current = get_version(conn).await?;
     super::compatibility::check(conn, LATEST_VERSION).await?;
     if current >= LATEST_VERSION {
-        return Ok(false);
+        return Ok(None);
     }
 
     eprintln!("[tokensave] migrating database schema v{current} → v{LATEST_VERSION}…");
@@ -424,7 +439,10 @@ pub async fn migrate(conn: &Connection) -> Result<bool> {
             // tables remain unmarked. The stamp rolls back on migration failure.
             super::compatibility::mark_empty(conn).await?;
         }
-        run_migrations(conn, current).await
+        if current < LATEST_VERSION {
+            run_migrations(conn, current).await?;
+        }
+        Ok(())
     }
     .await;
 
@@ -436,7 +454,7 @@ pub async fn migrate(conn: &Connection) -> Result<bool> {
                     message: format!("failed to commit migrations: {e}"),
                     operation: "migrate_commit".to_string(),
                 })?;
-            Ok(true)
+            Ok((current < LATEST_VERSION).then_some(current))
         }
         Err(e) => {
             let _ = conn.execute("ROLLBACK", ()).await;
@@ -541,6 +559,7 @@ async fn run_migration(conn: &Connection, version: u32) -> Result<()> {
         18 => migrate_v18(conn).await,
         19 => migrate_v19(conn).await,
         20 => migrate_v20(conn).await,
+        21 => migrate_v21(conn).await,
         _ => Err(TokenSaveError::Database {
             message: format!("unknown migration version: {version}"),
             operation: "run_migration".to_string(),
@@ -1902,5 +1921,22 @@ async fn migrate_v20(conn: &Connection) -> Result<()> {
         message: format!("v20: failed to index edge sites: {e}"),
         operation: "migrate_v20".to_string(),
     })?;
+    Ok(())
+}
+
+/// v21: retain the direct contribution when one edge has both kinds of evidence.
+async fn migrate_v21(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "edges").await? {
+        return Ok(());
+    }
+    if !table_columns(conn, "edges")
+        .await?
+        .iter()
+        .any(|column| column == "also_direct")
+    {
+        conn.execute_batch("ALTER TABLE edges ADD COLUMN also_direct INTEGER NOT NULL DEFAULT 0;")
+            .await?;
+    }
+    conn.execute_batch(DIRECT_EDGE_INDEX_SQL).await?;
     Ok(())
 }

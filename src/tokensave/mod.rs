@@ -406,8 +406,8 @@ impl TokenSave {
         let crashed = has_dirty_sentinel(project_root, &database);
 
         // Corruption must preserve the database, including user-authored state.
-        let open_result = Database::open(&db_path).await;
-        let (db, migrated) = match open_result {
+        let open_result = Database::open_with_migration_version(&db_path).await;
+        let (db, migrated_from) = match open_result {
             Ok(pair) => pair,
             Err(e) if crate::db::compatibility::is_refusal(&e) => return Err(e),
             Err(e) if Database::is_corruption_error(&e) => {
@@ -466,6 +466,8 @@ impl TokenSave {
             }
             Err(e) => return Err(e),
         };
+        let schema_requires_reindex =
+            migrated_from.is_some_and(crate::db::migrations::requires_reindex);
 
         // Never turn I/O or lock failures into a corruption verdict. Keep the
         // sentinel until the complete source-derived graph has been rebuilt.
@@ -484,7 +486,7 @@ impl TokenSave {
         if let Some(message) = interrupted_check_message(crashed, recover_interrupted) {
             eprintln!("{message}");
         }
-        if (recover_interrupted || migrated)
+        if (recover_interrupted || schema_requires_reindex)
             && serving_branch.is_some()
             && serving_branch != active_branch
         {
@@ -524,7 +526,7 @@ impl TokenSave {
             fallback_warning,
         };
 
-        if migrated || recover_interrupted {
+        if schema_requires_reindex || recover_interrupted {
             eprintln!(
                 "[tokensave] schema changed or operation interrupted — performing full re-index…"
             );

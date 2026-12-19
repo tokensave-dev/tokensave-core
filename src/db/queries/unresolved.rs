@@ -204,8 +204,8 @@ impl Database {
             })?;
 
         let mut out = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
-            let Ok(id) = row.get::<i64>(0) else { continue };
+        while let Some(row) = rows.next().await? {
+            let id = row.get::<i64>(0)?;
             // Column 0 is the id, so the shared mapper's offsets are shifted;
             // build the record here rather than teaching it two layouts.
             out.push((

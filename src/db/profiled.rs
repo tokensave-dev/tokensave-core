@@ -108,9 +108,18 @@ impl Database {
         sql: &str,
         params: impl IntoParams,
     ) -> libsql::Result<ProfiledRows> {
+        Self::profiled_query_on(self.conn(), op, sql, params).await
+    }
+
+    pub(crate) async fn profiled_query_on(
+        conn: &libsql::Connection,
+        op: DbOp,
+        sql: &str,
+        params: impl IntoParams,
+    ) -> libsql::Result<ProfiledRows> {
         let mut span = profile::span(op);
         span.mark_cancellable();
-        match self.conn().query(sql, params).await {
+        match conn.query(sql, params).await {
             Ok(rows) => Ok(ProfiledRows {
                 rows,
                 op,

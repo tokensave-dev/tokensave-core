@@ -794,7 +794,7 @@ impl Database {
         Ok(())
     }
 
-    async fn insert_ambiguous_calls(
+    pub(super) async fn insert_ambiguous_calls(
         tx: &libsql::Transaction,
         calls: &[AmbiguousCall],
     ) -> Result<()> {

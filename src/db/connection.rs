@@ -87,7 +87,7 @@ fn connect_retry_backoff(attempt: u32) -> std::time::Duration {
 pub struct Database {
     conn: Connection,
     /// Kept alive so the underlying database is not dropped.
-    _db: LibsqlDatabase,
+    database: LibsqlDatabase,
     read_only: bool,
     pub(super) trait_dispatch_callers: RwLock<HashMap<String, Vec<CachedTraitDispatchCaller>>>,
     /// Serializes write transactions so concurrent edit reindex and background
@@ -164,7 +164,8 @@ impl Database {
         .await?;
         // Reinitialization is an open/migrate, never a schema-version reset.
         if db_path.exists() && std::fs::metadata(db_path)?.len() > 0 {
-            return Self::try_open(db_path).await;
+            let (database, previous_version) = Self::try_open(db_path).await?;
+            return Ok((database, previous_version.is_some()));
         }
         let db =
             Builder::new_local(db_path)
@@ -202,7 +203,7 @@ impl Database {
 
         let database = Self {
             conn,
-            _db: db,
+            database: db,
             read_only: false,
             trait_dispatch_callers: RwLock::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
@@ -216,10 +217,15 @@ impl Database {
     /// Returns `(Self, migrated)` where `migrated` is `true` if schema
     /// migrations were applied during open.
     pub async fn open(db_path: &Path) -> Result<(Self, bool)> {
+        let (database, previous_version) = Self::open_with_migration_version(db_path).await?;
+        Ok((database, previous_version.is_some()))
+    }
+
+    pub(crate) async fn open_with_migration_version(db_path: &Path) -> Result<(Self, Option<u32>)> {
         connect_with_retry("open", || Self::try_open(db_path)).await
     }
 
-    async fn try_open(db_path: &Path) -> Result<(Self, bool)> {
+    async fn try_open(db_path: &Path) -> Result<(Self, Option<u32>)> {
         let busy = busy_timeout();
         super::compatibility::preflight_with_busy_timeout(
             db_path,
@@ -249,7 +255,7 @@ impl Database {
         super::compatibility::check(&conn, migrations::latest_version()).await?;
         let file_size = std::fs::metadata(db_path).map_or(0, |m| m.len());
         Self::apply_pragmas(&conn, file_size).await?;
-        let migrated = migrations::migrate(&conn).await;
+        let migrated = migrations::migrate_from(&conn).await;
         event(
             if migrated.is_ok() {
                 Level::Debug
@@ -258,14 +264,14 @@ impl Database {
             },
             "database",
             "migrate",
-            || serde_json::json!({ "success": migrated.is_ok(), "applied": migrated.as_ref().ok() }),
+            || serde_json::json!({ "success": migrated.is_ok(), "applied": migrated.as_ref().ok().map(Option::is_some) }),
         );
         let migrated = migrated?;
         purge_legacy_read_cache(&conn).await;
 
         let database = Self {
             conn,
-            _db: db,
+            database: db,
             read_only: false,
             trait_dispatch_callers: RwLock::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
@@ -353,7 +359,7 @@ impl Database {
 
         let database = Self {
             conn,
-            _db: db,
+            database: db,
             read_only: true,
             trait_dispatch_callers: RwLock::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
@@ -365,6 +371,16 @@ impl Database {
     /// Returns a reference to the underlying libsql connection.
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Opens a connection for an isolated write transaction. Readers using
+    /// `conn()` keep seeing the committed graph while this connection writes.
+    pub(super) async fn isolated_writer(&self) -> Result<Connection> {
+        let conn = self.database.connect()?;
+        conn.busy_timeout(busy_timeout())?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+            .await?;
+        Ok(conn)
     }
 
     /// Returns whether this handle was explicitly opened in read-only mode.

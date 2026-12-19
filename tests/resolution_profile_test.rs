@@ -242,6 +242,43 @@ async fn resolution_phases_are_recorded_per_run_kind_without_changing_the_graph(
         pass.rows_returned,
         "a forced-full pass attempts every stored reference"
     );
+    assert_eq!(series(&snap, ResolvePhase::Invalidate).count, 1);
+    assert!(!snap.contains_key(DbOp::DeleteResolvedEdgesForRefs.name()));
+
+    let clean = tempfile::tempdir().expect("clean index after forced resolution");
+    fixture(clean.path());
+    fs::write(clean.path().join("a.ts"), provider).expect("apply provider edit");
+    write_caller(clean.path(), 3);
+    let clean = index(clean.path()).await;
+    assert_eq!(edge_rows(&ts).await, edge_rows(&clean).await);
+    let ambiguities = |calls: Vec<tokensave_core::types::AmbiguousCall>| {
+        calls
+            .into_iter()
+            .map(|call| {
+                (
+                    call.from_node_id,
+                    call.reference_name,
+                    call.line,
+                    call.candidate_node_ids,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ambiguities(
+            ts.db()
+                .get_ambiguous_calls(None, 100)
+                .await
+                .expect("synced ambiguities")
+        ),
+        ambiguities(
+            clean
+                .db()
+                .get_ambiguous_calls(None, 100)
+                .await
+                .expect("clean ambiguities")
+        ),
+    );
 
     profile::set_mode(Mode::Off);
 }

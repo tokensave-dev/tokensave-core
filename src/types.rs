@@ -490,14 +490,15 @@ impl Edge {
     }
 }
 
-/// Appended to every edge `INSERT`: a duplicate of an existing edge is still
-/// skipped, but one carrying a provenance fills in a row that has none.
+/// Merge a direct edge and a resolved edge while retaining both contributions.
 ///
 /// The extractor's own copy of an edge (no provenance) can reach the table
 /// before the resolver's in an incremental sync; without this the first row
 /// won and a sync labelled the edge differently from a full index (#544).
-pub const EDGE_UPSERT_CLAUSE: &str = " ON CONFLICT DO UPDATE SET resolved_by = \
-     excluded.resolved_by WHERE edges.resolved_by IS NULL AND excluded.resolved_by IS NOT NULL";
+pub const EDGE_UPSERT_CLAUSE: &str = " ON CONFLICT DO UPDATE SET
+     resolved_by = COALESCE(edges.resolved_by, excluded.resolved_by), also_direct = 1
+     WHERE edges.also_direct = 0
+       AND (edges.resolved_by IS NULL) != (excluded.resolved_by IS NULL)";
 
 /// How the resolver bound a reference to its target (#544).
 ///
