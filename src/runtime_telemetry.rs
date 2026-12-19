@@ -168,21 +168,24 @@ fn sample_process() -> ProcessSnapshot {
 
     // First refresh: takes the baseline reading.
     let mut sys = System::new_with_specifics(
-        RefreshKind::new()
-            .with_processes(ProcessRefreshKind::new().with_cpu().with_memory())
-            .with_memory(sysinfo::MemoryRefreshKind::new().with_ram())
-            .with_cpu(sysinfo::CpuRefreshKind::new()),
-    );
+        RefreshKind::nothing()
+            .with_processes(ProcessRefreshKind::nothing().with_cpu().with_memory())
+            .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram())
+            .with_cpu(sysinfo::CpuRefreshKind::nothing()),
+    )
+    .ok();
     // Two reads bracketing a sleep are required: sysinfo reports
     // `cpu_usage()` as the delta between successive refreshes.
-    std::thread::sleep(CPU_SAMPLE_WINDOW);
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::new().with_cpu().with_memory(),
-    );
+    if let Some(sys) = &mut sys {
+        std::thread::sleep(CPU_SAMPLE_WINDOW);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+    }
 
-    let proc = sys.process(pid);
+    let proc = sys.as_ref().and_then(|sys| sys.process(pid));
     let rss_bytes = proc.map_or(0, sysinfo::Process::memory);
     let virtual_bytes = proc.map_or(0, sysinfo::Process::virtual_memory);
     let cpu_percent = proc.map_or(0.0, sysinfo::Process::cpu_usage);
@@ -194,8 +197,8 @@ fn sample_process() -> ProcessSnapshot {
         virtual_bytes,
         cpu_percent,
         uptime_secs,
-        system_cpu_count: sys.cpus().len(),
-        system_total_memory_bytes: sys.total_memory(),
+        system_cpu_count: sys.as_ref().map_or(0, |sys| sys.cpus().len()),
+        system_total_memory_bytes: sys.as_ref().map_or(0, System::total_memory),
     }
 }
 

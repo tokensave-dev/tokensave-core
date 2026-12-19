@@ -94,7 +94,7 @@ fn entry_path(dir: &Path, pid: u32) -> PathBuf {
 /// `memstats::alive_pids` answers the liveness half of this, but not the start
 /// time, and the start time is what distinguishes a live server from an
 /// unrelated process that inherited its PID.
-fn start_times(pids: &[u32]) -> HashMap<u32, u64> {
+fn start_times(pids: &[u32]) -> Option<HashMap<u32, u64>> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     let sys_pids: Vec<Pid> = pids
@@ -103,20 +103,22 @@ fn start_times(pids: &[u32]) -> HashMap<u32, u64> {
         .map(|&p| Pid::from_u32(p))
         .collect();
     if sys_pids.is_empty() {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
-    let mut sys = System::new();
+    let mut sys = System::new().ok()?;
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&sys_pids),
         true,
-        ProcessRefreshKind::new(),
+        ProcessRefreshKind::nothing(),
     );
-    pids.iter()
-        .filter_map(|&pid| {
-            let proc = sys.process(Pid::from_u32(pid))?;
-            Some((pid, proc.start_time()))
-        })
-        .collect()
+    Some(
+        pids.iter()
+            .filter_map(|&pid| {
+                let proc = sys.process(Pid::from_u32(pid))?;
+                Some((pid, proc.start_time()))
+            })
+            .collect(),
+    )
 }
 
 /// This process's start time as the OS reports it, so a recorded `started_at`
@@ -124,12 +126,14 @@ fn start_times(pids: &[u32]) -> HashMap<u32, u64> {
 /// wall-clock now if the process cannot see itself, which only weakens the
 /// PID-reuse check rather than breaking the entry.
 fn own_start_time(pid: u32) -> u64 {
-    start_times(&[pid]).get(&pid).copied().unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    })
+    start_times(&[pid])
+        .and_then(|times| times.get(&pid).copied())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        })
 }
 
 /// Every entry file in `dir`, paired with what it parsed to. A `None` payload
@@ -192,8 +196,10 @@ pub fn reap_at(dir: &Path) -> Vec<ServerEntry> {
             // used when the entry was written, and rejecting on that would reap
             // live servers — a far worse failure than keeping a stale row until
             // the next read.
-            live.get(&e.pid)
-                .is_some_and(|&now| now.abs_diff(e.started_at) <= 1)
+            live.as_ref().is_none_or(|live| {
+                live.get(&e.pid)
+                    .is_some_and(|&now| now.abs_diff(e.started_at) <= 1)
+            })
         });
         if keep {
             if let Some(e) = parsed {
@@ -401,7 +407,7 @@ mod tests {
         let own = std::process::id();
         let real = own_start_time(own);
         let stale = entry(own, real.saturating_sub(10_000), "/proj/gone");
-        let live = start_times(&[own]);
+        let live = start_times(&[own]).expect("read process start times");
 
         assert!(
             live.contains_key(&own),

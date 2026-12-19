@@ -36,8 +36,8 @@ const PARSER_ALLOWANCE: u64 = 128 * 1024 * 1024;
 /// Sample physical RAM only; no process scan, CPU refresh, swap or sleeps.
 /// sysinfo exposes visible cgroup v1/v2 limits on Linux when readable.
 pub(crate) fn available_memory_bytes() -> Option<u64> {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::new().with_ram());
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
     // sysinfo's cgroup reader requires a successful host-memory refresh.
     if system.total_memory() == 0 {
         return None;

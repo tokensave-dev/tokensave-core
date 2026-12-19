@@ -68,8 +68,7 @@ struct ExtractData {
 
 fn generate_token() -> io::Result<[u8; TOKEN_LEN]> {
     let mut buf = [0u8; TOKEN_LEN];
-    getrandom::getrandom(&mut buf)
-        .map_err(|e| io::Error::other(format!("getrandom failed: {e}")))?;
+    getrandom::fill(&mut buf).map_err(|e| io::Error::other(format!("getrandom failed: {e}")))?;
     Ok(buf)
 }
 
@@ -543,11 +542,14 @@ fn read_message<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Re
     let len = u32::from_le_bytes(len_buf) as usize;
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
-    bincode::deserialize(&buf).map_err(io::Error::other)
+    let (message, _) = bincode::serde::decode_from_slice(&buf, bincode::config::legacy())
+        .map_err(io::Error::other)?;
+    Ok(message)
 }
 
 fn write_message<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
-    let bytes = bincode::serialize(msg).map_err(io::Error::other)?;
+    let bytes =
+        bincode::serde::encode_to_vec(msg, bincode::config::legacy()).map_err(io::Error::other)?;
     let len =
         u32::try_from(bytes.len()).map_err(|_| io::Error::other("ipc message exceeds 4 GiB"))?;
     writer.write_all(&len.to_le_bytes())?;
@@ -603,6 +605,8 @@ mod tests {
         };
         let mut buf = Vec::new();
         write_message(&mut buf, &req).unwrap();
+        let legacy_frame = b"\x21\0\0\0\x06\0\0\0\0\0\0\0/tmp/x\x0b\0\0\0\0\0\0\0src/main.rs";
+        assert_eq!(buf, legacy_frame);
         let mut cursor = std::io::Cursor::new(buf);
         let decoded: ExtractRequest = read_message(&mut cursor).unwrap();
         assert_eq!(decoded.file_path, req.file_path);

@@ -311,11 +311,13 @@ fn write_sample_inner(mmap_path: &Path, s: &Sample, now: u64) -> std::io::Result
 fn sample_self() -> (u64, u64) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(std::process::id());
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        return (0, 0);
+    };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        ProcessRefreshKind::new().with_memory(),
+        ProcessRefreshKind::nothing().with_memory(),
     );
     sys.process(pid).map_or((0, 0), |p| {
         let ppid = p.parent().map_or(0, |pp| u64::from(pp.as_u32()));
@@ -340,11 +342,14 @@ fn alive_pids(pids: &[u64]) -> HashSet<u64> {
     if sys_pids.is_empty() {
         return HashSet::new();
     }
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        // Keep slots when process liveness cannot be checked.
+        return sys_pids.iter().map(|pid| u64::from(pid.as_u32())).collect();
+    };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&sys_pids),
         true,
-        ProcessRefreshKind::new(),
+        ProcessRefreshKind::nothing(),
     );
     pids.iter()
         .copied()

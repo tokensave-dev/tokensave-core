@@ -147,7 +147,13 @@ pub fn probe_resources() -> HostResources {
         .ok()
         .map(std::num::NonZeroUsize::get);
 
-    let mut system = sysinfo::System::new();
+    let Ok(mut system) = sysinfo::System::new() else {
+        return HostResources {
+            cpus,
+            memory_total: None,
+            memory_available: None,
+        };
+    };
     system.refresh_memory();
     let nonzero = |v: u64| (v > 0).then_some(v);
     let mut memory_total = nonzero(system.total_memory());
