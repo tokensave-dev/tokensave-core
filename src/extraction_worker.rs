@@ -543,11 +543,14 @@ fn read_message<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Re
     let len = u32::from_le_bytes(len_buf) as usize;
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
-    bincode::deserialize(&buf).map_err(io::Error::other)
+    let (message, _) = bincode_next::serde::decode_from_slice(&buf, bincode_next::config::legacy())
+        .map_err(io::Error::other)?;
+    Ok(message)
 }
 
 fn write_message<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
-    let bytes = bincode::serialize(msg).map_err(io::Error::other)?;
+    let bytes = bincode_next::serde::encode_to_vec(msg, bincode_next::config::legacy())
+        .map_err(io::Error::other)?;
     let len =
         u32::try_from(bytes.len()).map_err(|_| io::Error::other("ipc message exceeds 4 GiB"))?;
     writer.write_all(&len.to_le_bytes())?;
@@ -596,14 +599,16 @@ mod tests {
     }
 
     #[test]
-    fn message_round_trips() {
+    fn message_preserves_the_legacy_wire_format() {
         let req = ExtractRequest {
             project_root: PathBuf::from("/tmp/x"),
             file_path: "src/main.rs".into(),
         };
         let mut buf = Vec::new();
         write_message(&mut buf, &req).unwrap();
-        let mut cursor = std::io::Cursor::new(buf);
+        let legacy_frame = b"\x21\0\0\0\x06\0\0\0\0\0\0\0/tmp/x\x0b\0\0\0\0\0\0\0src/main.rs";
+        assert_eq!(buf, legacy_frame);
+        let mut cursor = std::io::Cursor::new(legacy_frame);
         let decoded: ExtractRequest = read_message(&mut cursor).unwrap();
         assert_eq!(decoded.file_path, req.file_path);
         assert_eq!(decoded.project_root, req.project_root);
