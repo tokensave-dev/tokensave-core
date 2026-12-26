@@ -14,9 +14,45 @@ impl TokenSave {
     /// the same name. BM25 alone does not distinguish kinds, so a `use foo`
     /// statement could outrank the actual `pub fn foo()` definition.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_ranked(query, limit, None).await
+    }
+
+    /// Searches only nodes in the given exact, repository-relative file paths.
+    ///
+    /// Each search channel applies the path restriction before selecting its
+    /// candidates, then the usual ranking returns up to `limit` matches.
+    /// Candidate selection depends on `limit`, so increasing it can reorder
+    /// earlier results. A blank query, an empty path list, or a zero limit
+    /// returns an empty result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database search fails.
+    pub async fn search_in_paths(
+        &self,
+        query: &str,
+        limit: usize,
+        paths: &[String],
+    ) -> Result<Vec<SearchResult>> {
+        if query.trim().is_empty() || paths.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let paths_json = serde_json::to_string(paths)?;
+        self.search_ranked(query, limit, Some(&paths_json)).await
+    }
+
+    async fn search_ranked(
+        &self,
+        query: &str,
+        limit: usize,
+        paths_json: Option<&str>,
+    ) -> Result<Vec<SearchResult>> {
         let overfetch = limit.saturating_mul(3).max(30);
         let trimmed_query = query.trim();
-        let mut raw = self.db.search_nodes(query, overfetch).await?;
+        let mut raw = self
+            .db
+            .search_nodes_scoped(query, overfetch, paths_json)
+            .await?;
 
         // FTS/BM25 can bury exact symbol definitions below many short import
         // rows. On Sonium, `LinearOperator` had dozens of `use ...LinearOperator`
@@ -32,7 +68,7 @@ impl TokenSave {
             }
             let exact = self
                 .db
-                .search_nodes_by_exact_name(&exact_names, overfetch)
+                .search_nodes_by_exact_name_scoped(&exact_names, overfetch, paths_json)
                 .await?;
             raw.extend(
                 exact
@@ -80,6 +116,17 @@ impl TokenSave {
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| {
+                    if paths_json.is_some() {
+                        (&a.node.file_path, a.node.start_line, &a.node.id).cmp(&(
+                            &b.node.file_path,
+                            b.node.start_line,
+                            &b.node.id,
+                        ))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
         });
         // Exact-phrase evidence outranks the kind heuristic. The sort above is
         // tier-first by design, so a `const` can never beat a function however
@@ -90,7 +137,10 @@ impl TokenSave {
         // one word with (#362). Prepend before truncation so the hit survives
         // the limit; ordinary single-word searches are untouched, since
         // `search_nodes_phrase` returns nothing for them.
-        let phrase_hits = self.db.search_nodes_phrase(trimmed_query, limit).await?;
+        let phrase_hits = self
+            .db
+            .search_nodes_phrase_scoped(trimmed_query, limit, paths_json)
+            .await?;
         if !phrase_hits.is_empty() {
             let promoted: HashSet<String> = phrase_hits.iter().map(|r| r.node.id.clone()).collect();
             ranked.retain(|r| !promoted.contains(&r.node.id));
