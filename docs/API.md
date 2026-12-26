@@ -178,6 +178,17 @@ own root, so hosts can initialize it or tell the user to.
 
 ## Indexing exclusions
 
+To keep submodule code in its own graph, set `"exclude_submodules": true` in
+the parent project's `.tokensave/config.json`. Reopen the project and call
+`TokenSave::sync` to remove previously indexed descendants. For example,
+a scan of `app` skips its checked-out submodule `app/libs/math`, even with a
+matching `force_include`. You can still index `app/libs/math` directly. Set
+the option there too to exclude its own nested submodules.
+
+The default is `false`. For a directory with a Git pointer file, the option
+requires a corresponding gitlink in the enclosing Git index. If that index
+is unreadable, the pointer alone does not trigger exclusion.
+
 `TokenSaveConfig::exclude` and `TokenSave::add_skip_folders` set explicit
 exclusions. These rules apply to Git-tracked files as well. The `default_exclude`
 list contains built-in exclusions. Core prunes build output and dependency trees

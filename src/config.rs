@@ -133,6 +133,9 @@ pub struct TokenSaveConfig {
     /// Whether to respect `.gitignore` rules when scanning files.
     #[serde(default)]
     pub git_ignore: bool,
+    /// Keep checked-out submodules below the project root out of this graph.
+    #[serde(default)]
+    pub exclude_submodules: bool,
     /// Default path-include substrings applied to analysis tool queries when
     /// no explicit `path_include` is provided by the caller.
     #[serde(default)]
@@ -371,6 +374,7 @@ impl Default for TokenSaveConfig {
             extract_docstrings: true,
             track_call_sites: true,
             git_ignore: true,
+            exclude_submodules: false,
             default_path_include: Vec::new(),
             default_path_exclude: Vec::new(),
             source_path_overrides: Vec::new(),
@@ -1067,11 +1071,38 @@ fn git_marker(dir: &Path) -> Option<GitMarker> {
 }
 
 /// Whether to prune this directory when encountered below the scan root.
-pub(crate) fn is_nested_checkout_root(dir: &Path) -> bool {
-    matches!(
-        git_marker(dir),
-        Some(GitMarker::RepositoryDirectory | GitMarker::LinkedWorktree)
-    )
+pub(crate) fn is_nested_checkout_root(dir: &Path, exclude_submodules: bool) -> bool {
+    match git_marker(dir) {
+        Some(GitMarker::RepositoryDirectory | GitMarker::LinkedWorktree) => true,
+        Some(GitMarker::RepositoryPointer) if exclude_submodules => is_gitlink(dir),
+        _ => false,
+    }
+}
+
+// A pointer can also come from git init --separate-git-dir. Only prune it
+// when the enclosing checkout's index confirms the gitlink. If we cannot
+// read that index, retain the previous scan behavior.
+fn is_gitlink(dir: &Path) -> bool {
+    use gix::index::entry::{Mode, Stage};
+
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let Ok(repo) = gix::discover(parent) else {
+        return false;
+    };
+    let Some(relative) = repo.workdir().and_then(|root| dir.strip_prefix(root).ok()) else {
+        return false;
+    };
+    let Ok(path) = gix::path::into_bstr(relative) else {
+        return false;
+    };
+    let path = gix::path::to_unix_separators_on_windows(path);
+    repo.index().is_ok_and(|index| {
+        index
+            .entry_by_path_and_stage(path.as_ref(), Stage::Unconflicted)
+            .is_some_and(|entry| entry.mode == Mode::COMMIT)
+    })
 }
 
 /// The root of the linked worktree that `start` is in, when the project that

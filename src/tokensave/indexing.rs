@@ -592,7 +592,8 @@ impl ScanDirPrune {
         // A linked worktree below the root is a second working tree of the
         // same repository (#865). No include glob re-admits it. The root is
         // exempt: a worktree with an index of its own is a project.
-        if depth > 0 && crate::config::is_nested_checkout_root(path) {
+        if depth > 0 && crate::config::is_nested_checkout_root(path, self.config.exclude_submodules)
+        {
             return false;
         }
         let rel_str = path
@@ -1694,7 +1695,7 @@ impl TokenSave {
                 break;
             }
             dir.push(part);
-            if crate::config::is_nested_checkout_root(&dir) {
+            if crate::config::is_nested_checkout_root(&dir, self.config.exclude_submodules) {
                 return true;
             }
         }
@@ -2821,8 +2822,15 @@ impl TokenSave {
 
     /// Revision of project-local extractor dispatch, scoped to this handle's database.
     pub(crate) fn dispatch_revision(&self) -> String {
-        self.manifest()
-            .map_or_else(String::new, |m| m.fingerprint().to_string())
+        // A scope change needs a full reconciliation even without file edits.
+        // Preserve the existing revision for projects using the default.
+        let mut revision = self
+            .manifest()
+            .map_or_else(String::new, |m| m.fingerprint().to_string());
+        if self.config.exclude_submodules {
+            revision.push_str(":exclude-submodules");
+        }
+        revision
     }
 
     pub(crate) async fn dispatch_changed(&self) -> Result<bool> {
@@ -3181,7 +3189,9 @@ impl TokenSave {
                     return true;
                 }
                 // The same rule as `ScanDirPrune::keeps` (#865).
-                if e.file_type().is_dir() && crate::config::is_nested_checkout_root(e.path()) {
+                if e.file_type().is_dir()
+                    && crate::config::is_nested_checkout_root(e.path(), config.exclude_submodules)
+                {
                     return false;
                 }
                 // Checked before every other rule so no `include` glob or
