@@ -32,6 +32,67 @@ pub(crate) fn augmentation_target(reference: &str) -> Option<(&str, &str)> {
         .rsplit_once("::")
 }
 
+const NAMED_CLASS_PREFIX: &str = "class of module ";
+const DEFAULT_CLASS_PREFIX: &str = "default class of module ";
+
+/// Which export of a module a JavaScript base class is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModuleExport<'a> {
+    Named(&'a str),
+    /// The default export, or the value of `module.exports`. The importer
+    /// chooses its `local` name.
+    Default {
+        local: &'a str,
+    },
+}
+
+/// A base class that a JavaScript file takes from another module (#135).
+///
+/// It is stored as the name of an `extends` reference. The name of the class is
+/// the last `::` segment, as in every other reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ModuleClass<'a> {
+    pub(crate) specifier: &'a str,
+    pub(crate) export: ModuleExport<'a>,
+}
+
+impl<'a> ModuleClass<'a> {
+    pub(crate) fn from_reference(reference: &'a str) -> Option<Self> {
+        if let Some(named) = reference.strip_prefix(NAMED_CLASS_PREFIX) {
+            let (specifier, name) = named.rsplit_once("::")?;
+            let export = ModuleExport::Named(name);
+            return Some(Self { specifier, export });
+        }
+        let (specifier, local) = reference
+            .strip_prefix(DEFAULT_CLASS_PREFIX)?
+            .rsplit_once("::")?;
+        let export = ModuleExport::Default { local };
+        Some(Self { specifier, export })
+    }
+
+    pub(crate) fn to_reference(self) -> String {
+        let (prefix, name) = match self.export {
+            ModuleExport::Named(name) => (NAMED_CLASS_PREFIX, name),
+            ModuleExport::Default { local } => (DEFAULT_CLASS_PREFIX, local),
+        };
+        format!("{prefix}{}::{name}", self.specifier)
+    }
+
+    /// The exported name, or the importer's name for a default export.
+    pub(crate) fn name(self) -> &'a str {
+        match self.export {
+            ModuleExport::Named(name) | ModuleExport::Default { local: name } => name,
+        }
+    }
+}
+
+/// The module that a reference names in addition to a declaration in it.
+pub(crate) fn referenced_module(reference: &str) -> Option<&str> {
+    augmentation_target(reference)
+        .map(|(module, _)| module)
+        .or_else(|| ModuleClass::from_reference(reference).map(|class| class.specifier))
+}
+
 /// Source extensions tried, in order, for an extensionless specifier.
 const EXTENSIONLESS_SUFFIXES: &[&str] = &[
     ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
@@ -42,10 +103,12 @@ const EXTENSIONLESS_SUFFIXES: &[&str] = &[
 /// script blocks the TypeScript extractor handles.
 #[must_use]
 pub fn is_js_family_importer(path: &str) -> bool {
-    matches!(
-        extension(path),
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" | "astro"
-    )
+    let ext = extension(path);
+    [
+        "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "astro",
+    ]
+    .iter()
+    .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 /// Whether `specifier` is relative (`./x`, `../x`, `.` or `..`) rather than a
@@ -94,9 +157,13 @@ pub fn relative_module_candidates(importer: &str, specifier: &str) -> Vec<String
         return out;
     }
 
-    let ts_importer = matches!(extension(importer), "ts" | "tsx" | "mts" | "cts");
+    let importer_ext = extension(importer);
+    let ts_importer = ["ts", "tsx", "mts", "cts"]
+        .iter()
+        .any(|candidate| importer_ext.eq_ignore_ascii_case(candidate));
     let file_name = target.rsplit('/').next().unwrap_or(&target);
-    let mapped: Option<(&str, &[&str])> = match extension(file_name) {
+    let file_ext = extension(file_name).to_ascii_lowercase();
+    let mapped: Option<(&str, &[&str])> = match file_ext.as_str() {
         "js" => Some(("js", &[".ts", ".tsx", ".d.ts"])),
         "jsx" => Some(("jsx", &[".tsx"])),
         "mjs" => Some(("mjs", &[".mts", ".d.mts"])),
@@ -227,6 +294,22 @@ mod tests {
         assert_eq!(
             relative_module_candidates("src/a/b.ts", "..")[0],
             "src/index.ts"
+        );
+    }
+
+    #[test]
+    fn uppercase_extensions_match_js_family() {
+        assert!(is_js_family_importer("upper.JS"));
+        assert!(is_js_family_importer("comp.VUE"));
+        assert!(!is_js_family_importer("js"));
+        assert!(!is_js_family_importer("vue"));
+        assert_eq!(
+            relative_module_candidates("use.JS", "./base.JS")[0],
+            "base.JS"
+        );
+        assert_eq!(
+            relative_module_candidates("use.TS", "./base.JS")[0],
+            "base.ts"
         );
     }
 }

@@ -6,6 +6,7 @@ mod cpp;
 mod frameworks;
 mod go;
 mod java;
+mod js_classes;
 mod python_imports;
 mod rust_modules;
 
@@ -873,6 +874,7 @@ pub struct ReferenceResolver<'a> {
     go: go::GoIndex<'a>,
     java: java::JavaIndex<'a>,
     python: python_imports::PythonModules<'a>,
+    js_classes: js_classes::JsClasses<'a>,
     rust_imports: rust_modules::RustImports<'a>,
     cpp_includes: cpp::IncludeIndex<'a>,
     /// Which Rust crates of the project can use each other. Without it, every
@@ -896,6 +898,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut go = go::GoIndex::default();
         let mut java = java::JavaIndex::default();
         let mut python = python_imports::PythonModules::default();
+        let mut js_classes = js_classes::JsClasses::default();
         let mut rust_imports = rust_modules::RustImports::default();
         let mut cpp_includes = cpp::IncludeIndex::default();
 
@@ -917,6 +920,7 @@ impl<'a> ReferenceResolver<'a> {
             go.insert(node);
             java.insert(node);
             python.insert(node);
+            js_classes.insert(node);
             rust_imports.insert(node);
             cpp_includes.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
@@ -1042,6 +1046,7 @@ impl<'a> ReferenceResolver<'a> {
             go,
             java,
             python,
+            js_classes,
             rust_imports,
             cpp_includes,
             rust_crates: RustCrates::default(),
@@ -1077,6 +1082,9 @@ impl<'a> ReferenceResolver<'a> {
         }
         if let Some(evidence) = ImportEvidence::decode(&uref.reference_name) {
             return self.resolve_python_import(uref, evidence);
+        }
+        if let Some(class) = js_classes::module_class(uref) {
+            return self.resolve_js_module_class(uref, class);
         }
         if uref.reference_kind == EdgeKind::Uses
             && lang_from_path(&uref.file_path) == "java"
@@ -1260,6 +1268,21 @@ impl<'a> ReferenceResolver<'a> {
             }
         }
 
+        // Anonymous JavaScript/TypeScript class expressions share the placeholder
+        // name `<anonymous>`, so `<anonymous>::<method>` must never resolve via
+        // `suffix_cache` across files or sibling anonymous classes (#135).
+        if uref.reference_kind == EdgeKind::Calls
+            && super::js_specifier::is_js_family_importer(&uref.file_path)
+            && (uref.reference_name.starts_with("<anonymous>::")
+                || uref.reference_name.contains("::<anonymous>::"))
+        {
+            let method = uref
+                .reference_name
+                .rsplit_once("::")
+                .map_or("", |(_, method)| method);
+            return self.resolve_js_anonymous_this_call(uref, method);
+        }
+
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
         // `Type::method`, `Self::method`, C++ `Class::method`, PHP `A::b`).
         if uref.reference_name.contains("::") {
@@ -1324,6 +1347,23 @@ impl<'a> ReferenceResolver<'a> {
             {
                 let bare_method = split_swift_call_selector(simple_name).0;
                 return self.try_swift_dotted_match(uref, bare_method);
+            }
+            // `this.<method>()` inside a JS/TS anonymous class expression must
+            // only resolve to a method on that exact enclosing class node,
+            // never to a sibling anonymous class or another file (#135).
+            if simple_name != uref.reference_name
+                && uref.reference_kind == EdgeKind::Calls
+                && super::js_specifier::is_js_family_importer(&uref.file_path)
+            {
+                if let Some(method) = uref
+                    .reference_name
+                    .strip_prefix("this.")
+                    .filter(|method| !method.contains('.'))
+                {
+                    if self.is_in_js_anonymous_class(&uref.from_node_id) {
+                        return self.resolve_js_anonymous_this_call(uref, method);
+                    }
+                }
             }
             if simple_name != uref.reference_name {
                 if let Some(resolved) = self.try_exact_name_match_scoped(
@@ -1586,6 +1626,7 @@ impl<'a> ReferenceResolver<'a> {
                     || self.is_csharp_new_candidate(uref)
                     // A package can export a declaration under another name.
                     || ImportEvidence::decode(&uref.reference_name).is_some()
+                    || js_classes::module_class(uref).is_some()
             });
 
         let results: Vec<_> = candidates

@@ -30,9 +30,12 @@ const PYTHON_IMPORT_REVISION: &str = "1";
 const GO_EXTRACTION_METADATA: &str = "go_extraction_revision";
 // Re-extract Go files for interface methods and typed receivers (#132).
 const GO_EXTRACTION_REVISION: &str = "1";
+const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
+// Re-extract JavaScript files for their base classes (#135).
+const JS_EXTRACTION_REVISION: &str = "1";
 const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
-// Re-extract Rust files for items declared inside macro calls (#130).
-const RUST_EXTRACTION_REVISION: &str = "1";
+// Re-extract Rust and Rattle files to drop false associated type edges (#147).
+const RUST_EXTRACTION_REVISION: &str = "2";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1169,6 +1172,9 @@ impl TokenSave {
             .set_metadata(GO_EXTRACTION_METADATA, GO_EXTRACTION_REVISION)
             .await?;
         self.db
+            .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
+            .await?;
+        self.db
             .set_metadata(RUST_EXTRACTION_METADATA, RUST_EXTRACTION_REVISION)
             .await?;
 
@@ -1968,6 +1974,7 @@ impl TokenSave {
             let resolver = ReferenceResolver::from_nodes(&all_nodes)
                 .with_rust_crates(rust_crates)
                 .with_go_embeds(go_embeds);
+            touched.follow_js_reexports(&resolver);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
@@ -2267,6 +2274,21 @@ impl TokenSave {
                     .extractor_for_file(path)
                     .is_some_and(|extractor| extractor.language_name() == "Go")
         };
+        // The same applies to JavaScript files.
+        let backfill_js = !branch_transition
+            && self
+                .db
+                .get_metadata(JS_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(JS_EXTRACTION_REVISION);
+        let legacy_js = |path: &str| {
+            backfill_js
+                && crate::extraction::typescript_extractor::may_hold_javascript(path)
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+        };
         let backfill_rust = !branch_transition
             && self
                 .db
@@ -2279,7 +2301,7 @@ impl TokenSave {
                 && self
                     .registry
                     .extractor_for_file(path)
-                    .is_some_and(|extractor| extractor.language_name() == "Rust")
+                    .is_some_and(|extractor| matches!(extractor.language_name(), "Rust" | "Rattle"))
         };
 
         let detection_fingerprint = format!(
@@ -2325,6 +2347,7 @@ impl TokenSave {
                         || legacy_c(path)
                         || legacy_python(path)
                         || legacy_go(path)
+                        || legacy_js(path)
                         || legacy_rust(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
@@ -2404,6 +2427,7 @@ impl TokenSave {
                         && !legacy_c(path)
                         && !legacy_python(path)
                         && !legacy_go(path)
+                        && !legacy_js(path)
                         && !legacy_rust(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
@@ -2736,6 +2760,7 @@ impl TokenSave {
                 let resolver = ReferenceResolver::from_nodes(&all_nodes)
                     .with_rust_crates(rust_crates)
                     .with_go_embeds(go_embeds);
+                touched.follow_js_reexports(&resolver);
                 caches_span.add_rows(all_nodes.len() as u64, 0);
                 caches_span.finish();
                 crate::memstats::record("sync:resolve:build_caches");
@@ -2825,6 +2850,11 @@ impl TokenSave {
         if backfill_go {
             self.db
                 .set_metadata(GO_EXTRACTION_METADATA, GO_EXTRACTION_REVISION)
+                .await?;
+        }
+        if backfill_js {
+            self.db
+                .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
                 .await?;
         }
         if backfill_rust {

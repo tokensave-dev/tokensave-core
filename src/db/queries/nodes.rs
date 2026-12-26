@@ -1118,6 +1118,12 @@ impl Database {
     /// another name than the declaration's keeps its statement too.
     /// Go struct methods, fields and type aliases keep theirs so typed
     /// receiver resolution can match receivers, field chains and aliases (#132).
+    /// A JavaScript or TypeScript class that is assigned (`module.exports = class {}`)
+    /// or extends a base keeps its bounded declaration signature (`extends ...`).
+    /// JS-family `const`, `export`, and `use` nodes keep their signatures so
+    /// `CommonJS` `require` bindings (including comments/whitespace around `=`
+    /// and destructuring), `export default` targets, and barrel re-exports
+    /// resolve identically during `sync` (#135).
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1152,6 +1158,43 @@ impl Database {
                          THEN signature
                          WHEN file_path LIKE '%.go'
                               AND kind IN ('struct_method', 'field', 'type_alias')
+                         THEN signature
+                         WHEN kind = 'class'
+                              AND (signature LIKE '%=%class%' OR signature LIKE '%extends%')
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind = 'const'
+                              AND (signature LIKE '%require%(%'
+                                   OR (name = '<anonymous>' AND signature LIKE '{%'
+                                       AND visibility = 'pub'))
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind = 'export'
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind = 'use'
+                              AND (signature LIKE 'import%' OR signature LIKE '%require%(%')
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
                          THEN signature
                          WHEN kind IN ('function', 'method', 'abstract_method', 'constructor',
                                        'template')

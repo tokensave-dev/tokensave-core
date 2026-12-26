@@ -16,6 +16,7 @@ use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
 
+mod js_classes;
 mod vue_options;
 
 /// Extracts code graph nodes and edges from TypeScript/JavaScript source files
@@ -35,6 +36,8 @@ struct ExtractionState {
     timestamp: u64,
     /// Whether the current declaration is inside an `export_statement`.
     in_export: bool,
+    /// The top-level names of the script, when it is JavaScript.
+    js_scope: Option<js_classes::JsScope>,
 }
 
 impl ExtractionState {
@@ -53,6 +56,7 @@ impl ExtractionState {
             source: source.as_bytes().to_vec(),
             timestamp,
             in_export: false,
+            js_scope: None,
         }
     }
 
@@ -74,13 +78,31 @@ impl ExtractionState {
     }
 }
 
+/// Whether scripts with this file extension are parsed as JavaScript.
+fn is_javascript_extension(extension: &str) -> bool {
+    ["js", "jsx", "mjs", "cjs"]
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+}
+
+/// Whether the classes of a file can come from the JavaScript grammar.
+pub(crate) fn may_hold_javascript(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vue") || is_javascript_extension(ext))
+}
+
 impl TypeScriptExtractor {
     /// Extract code graph nodes and edges from a TypeScript/JavaScript source file.
     ///
     /// `file_path` is used for qualified names and node IDs (not for I/O).
     /// `source` is the source code to parse.
     pub fn extract_typescript(file_path: &str, source: &str) -> ExtractionResult {
-        let ext = file_path.rsplit('.').next().unwrap_or("ts");
+        let ext = Path::new(file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("ts");
         Self::extract_regions(file_path, source, std::iter::once((ext, None)))
     }
 
@@ -128,24 +150,45 @@ impl TypeScriptExtractor {
         state.nodes.push(file_node);
         state.node_stack.push((file_path.to_string(), file_node_id));
 
+        // Collect JS scope across all script regions before extracting any
+        // region so `<script setup>` sees `<script>` declarations and imports
+        // regardless of block order in `.vue` files.
+        let mut parsed_regions = Vec::new();
+        let mut js_scope: Option<js_classes::JsScope> = None;
         for (extension, range) in regions {
             match Self::parse_source(source, extension, range) {
                 Ok(tree) => {
-                    Self::visit_children(&mut state, tree.root_node());
-                    if range.is_some()
-                        && Path::new(file_path)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
-                    {
-                        vue_options::visit(&mut state, tree.root_node());
+                    let is_js = is_javascript_extension(extension);
+                    if is_js {
+                        let scope = js_scope.get_or_insert_with(Default::default);
+                        // The names are only needed to find a base class.
+                        if source.contains("extends") {
+                            scope.add_script(&state.source, tree.root_node());
+                        }
                     }
+                    parsed_regions.push((tree, range, is_js));
                 }
                 Err(message) if range.is_none() => {
                     state.nodes.clear();
                     state.errors.push(message);
+                    parsed_regions.clear();
                     break;
                 }
                 Err(message) => state.errors.push(message),
+            }
+        }
+
+        let is_vue = Path::new(file_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"));
+        for (tree, range, is_js) in parsed_regions {
+            state.js_scope = if is_js { js_scope.take() } else { None };
+            Self::visit_children(&mut state, tree.root_node());
+            if is_js {
+                js_scope = state.js_scope.take();
+            }
+            if range.is_some() && is_vue {
+                vue_options::visit(&mut state, tree.root_node());
             }
         }
 
@@ -159,7 +202,7 @@ impl TypeScriptExtractor {
         let mut parser = Parser::new();
         let (key, label) = match extension {
             "tsx" => ("tsx", "TSX"),
-            "js" | "jsx" | "mjs" | "cjs" => ("javascript", "JavaScript"),
+            _ if is_javascript_extension(extension) => ("javascript", "JavaScript"),
             _ => ("typescript", "TypeScript"), // ts, mts, cts
         };
         let language = crate::extraction::ts_provider::language(key);
@@ -196,6 +239,12 @@ impl TypeScriptExtractor {
             "export_statement" => Self::visit_export_statement(state, node),
             "function_declaration" => Self::visit_function(state, node),
             "lexical_declaration" => Self::visit_lexical_declaration(state, node),
+            "variable_declaration" => {
+                let mut cursor = node.walk();
+                for declarator in node.named_children(&mut cursor) {
+                    js_classes::visit_declarator(state, declarator);
+                }
+            }
             // `abstract class` parses as its own node kind, not as a
             // `class_declaration` with a modifier. Dispatching only on the
             // latter dropped the class, every method on it, and every edge
@@ -212,8 +261,11 @@ impl TypeScriptExtractor {
                 // Namespace declarations appear as expression_statement > internal_module.
                 if let Some(internal) = find_child_by_kind(node, "internal_module") {
                     Self::visit_namespace(state, internal);
-                } else if Self::visit_prototype_assignment(state, node) {
-                    // `Foo.prototype.m = function () {}` defined a method of `Foo`.
+                } else if Self::visit_prototype_assignment(state, node)
+                    || js_classes::visit_assignment(state, node)
+                {
+                    // `Foo.prototype.m = function () {}` defined a method of
+                    // `Foo`, or `exports.Foo = class {}` defined a class.
                 } else if let Some(call) = find_child_by_kind(node, "call_expression") {
                     // Top-level describe()/it()/test() suites (#211).
                     if !Self::maybe_visit_test_call(state, call) {
@@ -411,14 +463,88 @@ impl TypeScriptExtractor {
         true
     }
 
+    /// Creates a `NodeKind::Export` node storing the statement text as its
+    /// signature so re-exports and exported bindings remain available during
+    /// resolution and incremental sync.
+    fn emit_export_node(state: &mut ExtractionState, node: TsNode<'_>) {
+        let text = state.node_text(node);
+        Self::emit_export_node_with_signature(state, node, text);
+    }
+
+    /// Creates a `NodeKind::Export` node with an explicit bounded signature.
+    fn emit_export_node_with_signature(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        signature: String,
+    ) {
+        let name = "export";
+        let start_line = node.start_position().row as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = generate_node_id(&state.file_path, &NodeKind::Export, &signature, start_line);
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Export,
+            name: name.to_string(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line: node.end_position().row as u32,
+            start_column: node.start_position().column as u32,
+            end_column: node.end_position().column as u32,
+            signature: Some(signature),
+            docstring: None,
+            visibility: Visibility::Pub,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id,
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+    }
+
+    /// Bounded signature starting at the `export` keyword token up to the start
+    /// of `decl_node`'s body, skipping any leading decorators.
+    fn export_header(
+        state: &ExtractionState,
+        export_node: TsNode<'_>,
+        decl_node: TsNode<'_>,
+    ) -> String {
+        let start_node = find_child_by_kind(export_node, "export").unwrap_or(export_node);
+        Self::signature_from(state, decl_node, start_node)
+    }
+
     /// Visit an `export_statement`. Sets `in_export` flag and recurses into the
     /// inner declaration.
     fn visit_export_statement(state: &mut ExtractionState, node: TsNode<'_>) {
         let prev_in_export = state.in_export;
         state.in_export = true;
-
-        // Also create an Export node to track the export itself.
-        let start_line = node.start_position().row as u32;
+        let mut emitted_export = false;
+        let is_default = Self::has_child_kind(node, "default");
+        let mut default_class: Option<TsNode<'_>> = None;
+        let mut default_func: Option<TsNode<'_>> = None;
+        let mut default_ident: Option<TsNode<'_>> = None;
+        let mut has_other_default_value = false;
 
         // Recurse into children to find the actual declaration.
         let mut cursor = node.walk();
@@ -426,67 +552,70 @@ impl TypeScriptExtractor {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "function_declaration" => Self::visit_function(state, child),
+                    "function_declaration" => {
+                        Self::visit_function(state, child);
+                        default_func = Some(child);
+                    }
+                    "generator_function_declaration" | "function_expression" | "function" => {
+                        default_func = Some(child);
+                    }
                     // See `visit_node`: `export abstract class` reaches here
                     // as `abstract_class_declaration` (#413).
                     "class_declaration" | "abstract_class_declaration" => {
                         Self::visit_class(state, child);
+                        default_class = Some(child);
                     }
-                    "interface_declaration" => Self::visit_interface(state, child, None),
-                    "enum_declaration" => Self::visit_enum(state, child),
-                    "type_alias_declaration" => Self::visit_type_alias(state, child),
-                    "lexical_declaration" => Self::visit_lexical_declaration(state, child),
+                    // `export default class extends Base {}` has no name and is
+                    // an expression.
+                    "class" if state.js_scope.is_some() => {
+                        Self::visit_class(state, child);
+                        default_class = Some(child);
+                    }
+                    "interface_declaration" => {
+                        Self::visit_interface(state, child, None);
+                        has_other_default_value = true;
+                    }
+                    "enum_declaration" => {
+                        Self::visit_enum(state, child);
+                        has_other_default_value = true;
+                    }
+                    "type_alias_declaration" => {
+                        Self::visit_type_alias(state, child);
+                        has_other_default_value = true;
+                    }
+                    "lexical_declaration" => {
+                        let is_const = Self::has_child_kind(child, "const");
+                        Self::visit_lexical_declaration(state, child);
+                        // Record non-const JS exports (`export let X = ...`) so
+                        // barrel resolution sees bindings that shadow `export *`.
+                        if state.js_scope.is_some()
+                            && !is_const
+                            && !js_classes::declaration_is_only_classes(child)
+                        {
+                            Self::emit_export_node(state, node);
+                            emitted_export = true;
+                        }
+                    }
+                    "variable_declaration" => {
+                        let mut decls = child.walk();
+                        for declarator in child.named_children(&mut decls) {
+                            js_classes::visit_declarator(state, declarator);
+                        }
+                        if state.js_scope.is_some()
+                            && !js_classes::declaration_is_only_classes(child)
+                        {
+                            Self::emit_export_node(state, node);
+                            emitted_export = true;
+                        }
+                    }
                     // Re-export or bare export like `export { foo }`
                     "export_clause" => {
-                        let text = state.node_text(node);
-                        let name = "export";
-                        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-                        let id = generate_node_id(
-                            &state.file_path,
-                            &NodeKind::Export,
-                            &text,
-                            start_line,
-                        );
-                        let graph_node = Node {
-                            id: id.clone(),
-                            kind: NodeKind::Export,
-                            name: name.to_string(),
-                            qualified_name,
-                            file_path: state.file_path.clone(),
-                            start_line,
-                            attrs_start_line: start_line,
-                            end_line: node.end_position().row as u32,
-                            start_column: node.start_position().column as u32,
-                            end_column: node.end_position().column as u32,
-                            signature: Some(text),
-                            docstring: None,
-                            visibility: Visibility::Pub,
-                            is_async: false,
-                            branches: 0,
-                            loops: 0,
-                            returns: 0,
-                            max_nesting: 0,
-                            unsafe_blocks: 0,
-                            unchecked_calls: 0,
-                            assertions: 0,
-                            cognitive_complexity: 0,
-                            distinct_operators: 0,
-                            distinct_operands: 0,
-                            total_operators: 0,
-                            total_operands: 0,
-                            updated_at: state.timestamp,
-                            parent_id: None,
-                        };
-                        state.nodes.push(graph_node);
-                        if let Some(parent_id) = state.parent_node_id() {
-                            state.edges.push(Edge {
-                                source: parent_id.to_string(),
-                                target: id,
-                                kind: EdgeKind::Contains,
-                                line: Some(start_line),
-                                resolved_by: None,
-                            });
-                        }
+                        Self::emit_export_node(state, node);
+                        emitted_export = true;
+                    }
+                    "identifier" => default_ident = Some(child),
+                    kind if child.is_named() && !matches!(kind, "comment" | "decorator") => {
+                        has_other_default_value = true;
                     }
                     _ => {}
                 }
@@ -494,6 +623,29 @@ impl TypeScriptExtractor {
                     break;
                 }
             }
+        }
+
+        // Record `export default ...` targets with bounded signatures so class
+        // defaults bind to the exact class node (including anonymous classes)
+        // and non-class defaults shadow any single-class fallback (#135).
+        if !emitted_export && is_default {
+            let signature = if let Some(cls) = default_class {
+                Self::export_header(state, node, cls)
+            } else if let Some(func) = default_func {
+                Self::export_header(state, node, func)
+            } else if let Some(ident) = default_ident.filter(|_| !has_other_default_value) {
+                format!("export default {}", state.node_text(ident))
+            } else {
+                "export default".to_string()
+            };
+            Self::emit_export_node_with_signature(state, node, signature);
+            emitted_export = true;
+        }
+
+        // Handle `export * from './base.js'` and `export * as ns from './base.js'`,
+        // which have no `export_clause` child in tree-sitter-javascript.
+        if !emitted_export && node.child_by_field_name("source").is_some() {
+            Self::emit_export_node(state, node);
         }
 
         state.in_export = prev_in_export;
@@ -585,6 +737,8 @@ impl TypeScriptExtractor {
                     // Check if this is an arrow function assignment.
                     if let Some(arrow) = find_child_by_kind(child, "arrow_function") {
                         Self::visit_arrow_function(state, child, arrow);
+                    } else if js_classes::visit_declarator(state, child) {
+                        // `const Foo = class {}` defined the class `Foo`.
                     } else if is_const {
                         // It's a const variable (not an arrow function).
                         Self::visit_const_variable(state, child);
@@ -787,17 +941,33 @@ impl TypeScriptExtractor {
         let name = find_child_by_kind(node, "type_identifier")
             .or_else(|| find_child_by_kind(node, "identifier"))
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        Self::visit_named_class(state, node, name, node);
+    }
+
+    /// Extract the class `node` under `name`. `definition` is the code that
+    /// defines the name: the class itself, or the declarator or statement that
+    /// assigns a class expression. Returns the ID of the class.
+    fn visit_named_class(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        name: String,
+        definition: TsNode<'_>,
+    ) -> String {
         let visibility = if state.in_export {
             Visibility::Pub
         } else {
             Visibility::Private
         };
-        let docstring = Self::extract_jsdoc(state, node);
-        let signature = Some(Self::extract_signature(state, node));
-        let start_line = node.start_position().row as u32;
-        let end_line = node.end_position().row as u32;
-        let start_column = node.start_position().column as u32;
-        let end_column = node.end_position().column as u32;
+        let documented = definition
+            .parent()
+            .filter(|_| definition.kind() == "variable_declarator")
+            .unwrap_or(definition);
+        let docstring = Self::extract_jsdoc(state, documented);
+        let signature = Some(Self::signature_from(state, node, definition));
+        let start_line = definition.start_position().row as u32;
+        let end_line = definition.end_position().row as u32;
+        let start_column = definition.start_position().column as u32;
+        let end_column = definition.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
         let id = generate_node_id(&state.file_path, &NodeKind::Class, &name, start_line);
 
@@ -863,6 +1033,7 @@ impl TypeScriptExtractor {
             Self::visit_class_body(state, body);
             state.node_stack.pop();
         }
+        id
     }
 
     /// Visit the body of a class, extracting methods and fields.
@@ -1731,6 +1902,10 @@ impl TypeScriptExtractor {
     /// Extract extends/implements from a class heritage clause.
     fn extract_class_heritage(state: &mut ExtractionState, node: TsNode<'_>, class_id: &str) {
         if let Some(heritage) = find_child_by_kind(node, "class_heritage") {
+            if state.js_scope.is_some() {
+                js_classes::visit_heritage(state, heritage, class_id);
+                return;
+            }
             let mut cursor = heritage.walk();
             if cursor.goto_first_child() {
                 loop {
@@ -1833,6 +2008,7 @@ impl TypeScriptExtractor {
             .iter()
             .rev()
             .find(|(_, id)| id.starts_with("class:"))
+            .filter(|(name, _)| name != "<anonymous>")
             .map(|(name, _)| name.clone())
     }
 
@@ -2395,12 +2571,17 @@ impl TypeScriptExtractor {
 
     /// Extract the function/method signature (everything up to the body `{`).
     fn extract_signature(state: &ExtractionState, node: TsNode<'_>) -> String {
+        Self::signature_from(state, node, node)
+    }
+
+    /// The text from the start of `definition` to the body of `node`.
+    fn signature_from(state: &ExtractionState, node: TsNode<'_>, definition: TsNode<'_>) -> String {
         // Cut at the body node's start, not at the first `{`: destructured
         // parameters like `({ label, value }: Props)` contain braces (#205).
         let body_start = node
             .child_by_field_name("body")
             .map_or_else(|| node.end_byte(), |b| b.start_byte());
-        let start = node.start_byte();
+        let start = definition.start_byte();
         std::str::from_utf8(&state.source[start..body_start])
             .unwrap_or("<invalid utf8>")
             .trim()
@@ -2522,5 +2703,22 @@ impl crate::extraction::LanguageExtractor for TypeScriptExtractor {
 
     fn extract(&self, file_path: &str, source: &str) -> ExtractionResult {
         TypeScriptExtractor::extract_typescript(file_path, source)
+    }
+}
+
+#[cfg(test)]
+mod js_extension_tests {
+    use super::may_hold_javascript;
+
+    #[test]
+    fn may_hold_javascript_checks_real_extensions_case_insensitively() {
+        assert!(may_hold_javascript("app.js"));
+        assert!(may_hold_javascript("upper.JS"));
+        assert!(may_hold_javascript("comp.VUE"));
+        assert!(may_hold_javascript("dir/mod.MJS"));
+        assert!(!may_hold_javascript("js"));
+        assert!(!may_hold_javascript("vue"));
+        assert!(!may_hold_javascript("dir.js/readme"));
+        assert!(!may_hold_javascript("app.ts"));
     }
 }

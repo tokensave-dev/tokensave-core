@@ -17,7 +17,7 @@ mod scala_extractor;
 mod svelte_extractor;
 pub(crate) mod swift_constants;
 mod swift_extractor;
-mod typescript_extractor;
+pub(crate) mod typescript_extractor;
 mod vue_extractor;
 pub(crate) mod winforms;
 

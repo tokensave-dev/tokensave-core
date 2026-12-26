@@ -789,6 +789,38 @@ mod tests {
         assert_eq!(refreshed, expected);
     }
 
+    /// The same holds for JavaScript files (#135).
+    #[tokio::test]
+    async fn unchanged_javascript_files_do_not_count_toward_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial = project(tmp.path()).await;
+        for file in ["one.js", "two.mjs", "three.vue"] {
+            std::fs::write(tmp.path().join(file), "class A {}\n").unwrap();
+        }
+        git(tmp.path(), &["add", "."]);
+        git(tmp.path(), &["commit", "-m", "javascript files"]);
+        initial.sync().await.unwrap();
+        // An index from before the revision existed.
+        let conn = initial.db.conn();
+        let age = "DELETE FROM metadata WHERE key = 'js_extraction_revision'";
+        conn.execute(age, ()).await.unwrap();
+        let mut config = load_config(tmp.path()).unwrap();
+        config.max_auto_sync_files = 1;
+        save_config(tmp.path(), &config).unwrap();
+
+        switch_to_feature(tmp.path());
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(lease.is_switched());
+        drop(lease);
+
+        let feature = open_isolated(tmp.path()).await;
+        assert_eq!(feature.active_branch(), Some("feature"));
+        let mut refreshed = feature.sync().await.unwrap().modified_paths;
+        refreshed.sort();
+        assert_eq!(refreshed, ["one.js", "three.vue", "two.mjs"]);
+    }
+
     #[tokio::test]
     async fn a_switched_context_past_the_limit_is_served_with_a_warning() {
         let tmp = tempfile::tempdir().unwrap();

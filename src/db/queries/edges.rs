@@ -2,6 +2,7 @@
 use super::*;
 use crate::extraction::python_imports::ImportEvidence;
 use crate::profile::{DbOp, ResolvePhase};
+use crate::resolution::js_specifier::ModuleClass;
 
 /// Deletes resolver-written edges for the JSON array of
 /// [source, line, kind, simple target name] keys, where a null name stands for
@@ -83,16 +84,18 @@ async fn clear_overlapping_resolution(
 /// the qualifier of their name share a key, as their edges are matched by
 /// the same DELETE. An `extends` reference has a second key, because its edge
 /// is stored as `implements` when the target is a C# or Swift interface. A
-/// Python reference through an import has no target name, because a package can
-/// export a declaration under another one. This clears the whole site, whose
-/// other references an incremental pass resolves again as well.
+/// Python reference through an import and a JavaScript base class from another
+/// module have no target name, because a module can export a declaration under
+/// another one. This clears the whole site, whose other references an
+/// incremental pass resolves again as well.
 fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, Option<&str>)> {
     let mut keys: Vec<_> = refs
         .iter()
         .flat_map(|r| {
-            let target = ImportEvidence::decode(&r.reference_name)
-                .is_none()
-                .then(|| crate::resolution::target_ref_name(&r.reference_name));
+            let is_imported = ImportEvidence::decode(&r.reference_name).is_some()
+                || ModuleClass::from_reference(&r.reference_name).is_some();
+            let target =
+                (!is_imported).then(|| crate::resolution::target_ref_name(&r.reference_name));
             let stored_as =
                 (r.reference_kind == EdgeKind::Extends).then_some(EdgeKind::Implements.as_str());
             std::iter::once(r.reference_kind.as_str())

@@ -126,6 +126,8 @@ pub struct TouchedSet {
     go_surface_changed: bool,
     java_changed: bool,
     python: TouchedPython,
+    /// Barrel files that transitively re-export any file touched this sync.
+    js_reexporters: HashSet<String>,
 }
 
 impl TouchedSet {
@@ -170,6 +172,15 @@ impl TouchedSet {
         self.python.follow(nodes, &self.names);
     }
 
+    /// Extends the touched set with JavaScript barrel files that transitively
+    /// re-export any file touched in this sync (#135).
+    pub(crate) fn follow_js_reexports(
+        &mut self,
+        resolver: &super::resolver::ReferenceResolver<'_>,
+    ) {
+        self.js_reexporters = resolver.affected_js_reexporters(&self.names, &self.files);
+    }
+
     /// Records nodes that were inserted or deleted this sync.
     pub fn touch_nodes<'n>(&mut self, nodes: impl IntoIterator<Item = &'n TouchedNode>) {
         for node in nodes {
@@ -200,7 +211,8 @@ impl TouchedSet {
     ///
     /// A relative JS/TS import (`./hash.js`) resolves to a `File` node, whose
     /// name is its path, so it is re-attempted when any file it may name was
-    /// added or removed (#647).
+    /// added or removed (#647). A JavaScript base class from such an import
+    /// depends on that file in the same way (#135).
     pub fn needs_resolve(&self, file_path: &str, reference_name: &str) -> bool {
         self.files.contains(file_path)
             // A superclass, return type or field type can change in a file
@@ -238,11 +250,12 @@ impl TouchedSet {
                 }))
             || super::relative_module_candidates(
                 file_path,
-                super::js_specifier::augmentation_target(reference_name)
-                    .map_or(reference_name, |(module, _)| module),
+                super::js_specifier::referenced_module(reference_name).unwrap_or(reference_name),
             )
                 .iter()
-                .any(|candidate| self.names.contains(candidate))
+                .any(|candidate| {
+                    self.names.contains(candidate) || self.js_reexporters.contains(candidate)
+                })
     }
 
     /// The files whose references were re-extracted this sync.
