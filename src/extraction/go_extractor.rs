@@ -1,6 +1,8 @@
 /// Tree-sitter based Go source code extractor.
 ///
 /// Parses Go source files and emits nodes and edges for the code graph.
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
@@ -10,6 +12,57 @@ use crate::extraction::ts_state::{find_child_by_kind, ExtractionState};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
+
+/// Maximum field-access chain depth recorded for Go typed-receiver calls.
+const MAX_RECEIVER_CHAIN_DEPTH: usize = 8;
+
+/// Lexical receiver-type bindings inside a Go function, method, or closure.
+///
+/// Entries map a variable name to `Some(type_spelling)` when its static type
+/// is known (`Querier`, `storage.Querier`) or `None` when a nested declaration
+/// shadows an outer binding with an unknown type.
+#[derive(Default)]
+struct GoScopes {
+    frames: Vec<HashMap<String, Option<String>>>,
+    type_parameters: HashSet<String>,
+}
+
+impl GoScopes {
+    fn new() -> Self {
+        Self {
+            frames: vec![HashMap::new()],
+            type_parameters: HashSet::new(),
+        }
+    }
+
+    fn push(&mut self) {
+        self.frames.push(HashMap::new());
+    }
+
+    fn pop(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    fn bind(&mut self, name: String, type_name: Option<String>) {
+        if name == "_" || name.is_empty() {
+            return;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.insert(name, type_name);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&str> {
+        for frame in self.frames.iter().rev() {
+            if let Some(entry) = frame.get(name) {
+                return entry.as_deref();
+            }
+        }
+        None
+    }
+}
 
 /// Extracts code graph nodes and edges from Go source files using tree-sitter.
 pub struct GoExtractor;
@@ -389,9 +442,15 @@ impl GoExtractor {
         // Extract generic type parameters.
         Self::extract_type_params(state, node, &id);
 
-        // Extract call sites from the function body.
+        // Extract call sites from the function body with parameter receiver types.
         if let Some(body) = find_child_by_kind(node, "block") {
-            Self::extract_call_sites(state, body, &id);
+            let mut scopes = GoScopes::new();
+            Self::collect_function_type_parameters(state, node, &mut scopes);
+            if let Some(params) = node.child_by_field_name("parameters") {
+                Self::bind_parameter_list(state, params, &mut scopes);
+            }
+            Self::bind_result_parameters(state, node, &mut scopes);
+            Self::extract_call_sites_with_scopes(state, body, &id, &mut scopes);
         }
     }
 
@@ -457,9 +516,18 @@ impl GoExtractor {
         // Extract receiver type and create a Receives edge.
         Self::extract_receiver(state, node, &id);
 
-        // Extract call sites from the method body.
+        // Extract call sites from the method body with receiver and parameter types.
         if let Some(body) = find_child_by_kind(node, "block") {
-            Self::extract_call_sites(state, body, &id);
+            let mut scopes = GoScopes::new();
+            if let Some(receiver) = node.child_by_field_name("receiver") {
+                Self::collect_receiver_type_parameters(state, receiver, &mut scopes);
+                Self::bind_parameter_list(state, receiver, &mut scopes);
+            }
+            if let Some(params) = node.child_by_field_name("parameters") {
+                Self::bind_parameter_list(state, params, &mut scopes);
+            }
+            Self::bind_result_parameters(state, node, &mut scopes);
+            Self::extract_call_sites_with_scopes(state, body, &id, &mut scopes);
         }
     }
 
@@ -584,65 +652,90 @@ impl GoExtractor {
         }
     }
 
-    /// Extract a single field from a `field_declaration` node.
+    /// Extract one or more fields from a `field_declaration` node.
+    ///
+    /// Go allows comma-separated field names sharing a type (`a, b Querier`),
+    /// so emit one `Field` node per `field_identifier` (or `<anonymous>` for
+    /// embedded fields with no explicit name).
     fn extract_single_field(state: &mut ExtractionState, node: TsNode<'_>) {
-        let name = find_child_by_kind(node, "field_identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
-        let visibility = Self::go_visibility(&name);
+        let mut names = Vec::new();
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                if cursor.field_name() == Some("name") {
+                    let child = cursor.node();
+                    if child.kind() == "field_identifier" {
+                        names.push(state.node_text(child));
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        if names.is_empty() {
+            names.push("<anonymous>".to_string());
+        }
         let text = state.node_text(node);
+        let signature = Some(text.trim().to_string());
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Field, &name, start_line);
+        let tag_node = find_child_by_kind(node, "raw_string_literal");
 
-        let graph_node = Node {
-            id: id.clone(),
-            kind: NodeKind::Field,
-            name: name.clone(),
-            qualified_name,
-            file_path: state.file_path.clone(),
-            start_line,
-            attrs_start_line: start_line,
-            end_line,
-            start_column,
-            end_column,
-            signature: Some(text.trim().to_string()),
-            docstring: None,
-            visibility,
-            is_async: false,
-            branches: 0,
-            loops: 0,
-            returns: 0,
-            max_nesting: 0,
-            unsafe_blocks: 0,
-            unchecked_calls: 0,
-            assertions: 0,
-            cognitive_complexity: 0,
-            distinct_operators: 0,
-            distinct_operands: 0,
-            total_operators: 0,
-            total_operands: 0,
-            updated_at: state.timestamp,
-            parent_id: None,
-        };
-        state.nodes.push(graph_node);
+        for name in names {
+            let visibility = Self::go_visibility(&name);
+            let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+            let id = generate_node_id(&state.file_path, &NodeKind::Field, &name, start_line);
 
-        // Contains edge from parent (the struct).
-        if let Some(parent_id) = state.parent_node_id() {
-            state.edges.push(Edge {
-                source: parent_id.to_string(),
-                target: id.clone(),
-                kind: EdgeKind::Contains,
-                line: Some(start_line),
-                resolved_by: None,
-            });
-        }
+            let graph_node = Node {
+                id: id.clone(),
+                kind: NodeKind::Field,
+                name: name.clone(),
+                qualified_name,
+                file_path: state.file_path.clone(),
+                start_line,
+                attrs_start_line: start_line,
+                end_line,
+                start_column,
+                end_column,
+                signature: signature.clone(),
+                docstring: None,
+                visibility,
+                is_async: false,
+                branches: 0,
+                loops: 0,
+                returns: 0,
+                max_nesting: 0,
+                unsafe_blocks: 0,
+                unchecked_calls: 0,
+                assertions: 0,
+                cognitive_complexity: 0,
+                distinct_operators: 0,
+                distinct_operands: 0,
+                total_operators: 0,
+                total_operands: 0,
+                updated_at: state.timestamp,
+                parent_id: None,
+            };
+            state.nodes.push(graph_node);
 
-        // Extract struct tags (raw_string_literal in field_declaration).
-        if let Some(tag_node) = find_child_by_kind(node, "raw_string_literal") {
-            Self::extract_struct_tag(state, tag_node, &name, &id);
+            // Contains edge from parent (the struct).
+            if let Some(parent_id) = state.parent_node_id() {
+                state.edges.push(Edge {
+                    source: parent_id.to_string(),
+                    target: id.clone(),
+                    kind: EdgeKind::Contains,
+                    line: Some(start_line),
+                    resolved_by: None,
+                });
+            }
+
+            // Extract struct tags (raw_string_literal in field_declaration).
+            if let Some(tag_node) = tag_node {
+                Self::extract_struct_tag(state, tag_node, &name, &id);
+            }
         }
     }
 
@@ -770,12 +863,20 @@ impl GoExtractor {
             });
         }
 
-        // Extract embedded interfaces (type_elem children).
-        Self::extract_interface_embeddings(state, iface_type, &id);
+        // Skip method/embedding extraction for unnamed interfaces produced by
+        // syntax recovery so bogus `<anonymous>::Method` nodes are never emitted.
+        if name == "<anonymous>" {
+            return;
+        }
+
+        // Extract declared methods (`method_elem`) and embedded interfaces (`type_elem`).
+        state.node_stack.push((name.to_string(), id.clone()));
+        Self::extract_interface_members(state, iface_type, &id);
+        state.node_stack.pop();
     }
 
-    /// Extract embedded interface types from an `interface_type` node.
-    fn extract_interface_embeddings(
+    /// Extract methods and embedded interface types from an `interface_type` node.
+    fn extract_interface_members(
         state: &mut ExtractionState,
         iface_type: TsNode<'_>,
         iface_id: &str,
@@ -784,27 +885,128 @@ impl GoExtractor {
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                if child.kind() == "type_elem" {
-                    // type_elem contains a type_identifier for the embedded interface.
-                    if let Some(type_id) = find_child_by_kind(child, "type_identifier") {
-                        let embedded_name = state.node_text(type_id);
-                        let line = child.start_position().row as u32;
-                        let column = child.start_position().column as u32;
-                        state.unresolved_refs.push(UnresolvedRef {
-                            from_node_id: iface_id.to_string(),
-                            reference_name: embedded_name,
-                            reference_kind: EdgeKind::Extends,
-                            line,
-                            column,
-                            file_path: state.file_path.clone(),
-                        });
-                    }
+                match child.kind() {
+                    "method_elem" => Self::visit_interface_method(state, child),
+                    "type_elem" => Self::extract_interface_embedding(state, child, iface_id),
+                    _ => {}
                 }
                 if !cursor.goto_next_sibling() {
                     break;
                 }
             }
         }
+    }
+
+    /// Extract a `method_elem` inside an `interface_type` as an `AbstractMethod`
+    /// owned by the enclosing `InterfaceType` node (#132).
+    fn visit_interface_method(state: &mut ExtractionState, node: TsNode<'_>) {
+        let Some(name_node) = node
+            .child_by_field_name("name")
+            .or_else(|| find_child_by_kind(node, "field_identifier"))
+        else {
+            return;
+        };
+        let name = state.node_text(name_node);
+        let visibility = Self::go_visibility(&name);
+        let signature = Some(state.node_text(node).trim().to_string());
+        let docstring = Self::extract_docstring(state, node);
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let mut id = generate_node_id(
+            &state.file_path,
+            &NodeKind::AbstractMethod,
+            &name,
+            start_line,
+        );
+        // Keep IDs unique if two interfaces declare same-named methods on one line.
+        if !state.go_interface_method_ids.insert(id.clone()) {
+            let disambiguated = format!("{qualified_name}@{start_column}");
+            id = generate_node_id(
+                &state.file_path,
+                &NodeKind::AbstractMethod,
+                &disambiguated,
+                start_line,
+            );
+            state.go_interface_method_ids.insert(id.clone());
+        }
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::AbstractMethod,
+            name,
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id,
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+    }
+
+    /// Extract an embedded interface type from a single `type_elem` child.
+    /// Handles bare names (`Reader`), package-qualified names (`io.Reader`),
+    /// and generic instantiations (`Constraint[T]`, `pkg.Constraint[T]`), while
+    /// skipping union/negated/primitive constraints.
+    fn extract_interface_embedding(
+        state: &mut ExtractionState,
+        type_elem: TsNode<'_>,
+        iface_id: &str,
+    ) {
+        if type_elem.named_child_count() != 1 {
+            return;
+        }
+        let Some(elem) = type_elem.named_child(0) else {
+            return;
+        };
+        let Some(embedded_name) = Self::extract_go_type_name(state, elem) else {
+            return;
+        };
+        if matches!(embedded_name.as_str(), "any" | "comparable") {
+            return;
+        }
+        let line = type_elem.start_position().row as u32;
+        let column = type_elem.start_position().column as u32;
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: iface_id.to_string(),
+            reference_name: embedded_name,
+            reference_kind: EdgeKind::Extends,
+            line,
+            column,
+            file_path: state.file_path.clone(),
+        });
     }
 
     /// Extract a type alias (e.g., `type StringSlice = []string`).
@@ -1155,18 +1357,339 @@ impl GoExtractor {
     }
 
     /// Extract the type name from a receiver `parameter_declaration`.
-    /// Handles both `c Circle` and `c *Circle` forms.
+    /// Handles value, pointer, and generic forms (`c Circle`, `c *Circle`,
+    /// `b *Box[T]`).
     fn extract_receiver_type_name(state: &ExtractionState, param: TsNode<'_>) -> Option<String> {
-        // Look for type_identifier directly or inside pointer_type.
-        if let Some(type_id) = find_child_by_kind(param, "type_identifier") {
-            return Some(state.node_text(type_id));
-        }
-        if let Some(ptr_type) = find_child_by_kind(param, "pointer_type") {
-            if let Some(type_id) = find_child_by_kind(ptr_type, "type_identifier") {
-                return Some(state.node_text(type_id));
+        let type_node = param.child_by_field_name("type")?;
+        Self::extract_go_type_name(state, type_node)
+    }
+
+    /// Unwrap a Go type AST node to a `Type` or `pkg.Type` spelling suitable
+    /// for method lookup and interface embedding.
+    ///
+    /// Unwraps `*T`, `(T)`, and `T[A, B]`, and rejects composite containers
+    /// (`[]T`, `[N]T`, `map[K]V`, `chan T`, `func(...)`), inline `interface{}` /
+    /// `struct{}`, and predeclared pseudo-types (`any`, `comparable`, `error`,
+    /// `nil`).
+    fn extract_go_type_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        let mut current = node;
+        loop {
+            match current.kind() {
+                "pointer_type" | "parenthesized_type" => {
+                    current = current.named_child(0)?;
+                }
+                "generic_type" => {
+                    current = current.child_by_field_name("type")?;
+                }
+                "type_identifier" => {
+                    let name = state.node_text(current);
+                    if matches!(name.as_str(), "any" | "comparable" | "error" | "nil") {
+                        return None;
+                    }
+                    return Some(name);
+                }
+                "qualified_type" => {
+                    let pkg = current.child_by_field_name("package")?;
+                    let name = current.child_by_field_name("name")?;
+                    return Some(format!(
+                        "{}.{}",
+                        state.node_text(pkg),
+                        state.node_text(name)
+                    ));
+                }
+                _ => return None,
             }
         }
-        None
+    }
+
+    /// Bind named return parameters from a function, method, or closure signature.
+    fn bind_result_parameters(state: &ExtractionState, node: TsNode<'_>, scopes: &mut GoScopes) {
+        if let Some(result) = node.child_by_field_name("result") {
+            if result.kind() == "parameter_list" {
+                Self::bind_parameter_list(state, result, scopes);
+            }
+        }
+    }
+
+    /// Bind all named parameters in a `parameter_list` into the top scope.
+    fn bind_parameter_list(state: &ExtractionState, params: TsNode<'_>, scopes: &mut GoScopes) {
+        let mut cursor = params.walk();
+        if !cursor.goto_first_child() {
+            return;
+        }
+        loop {
+            let child = cursor.node();
+            match child.kind() {
+                "parameter_declaration" => {
+                    let type_name = child
+                        .child_by_field_name("type")
+                        .and_then(|ty| Self::extract_go_type_name(state, ty));
+                    let mut inner = child.walk();
+                    if inner.goto_first_child() {
+                        loop {
+                            if inner.field_name() == Some("name") {
+                                let name_node = inner.node();
+                                if name_node.kind() == "identifier" {
+                                    scopes.bind(state.node_text(name_node), type_name.clone());
+                                }
+                            }
+                            if !inner.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "variadic_parameter_declaration" => {
+                    // Variadic parameters have slice type `[]T`, so shadow any
+                    // outer binding with an unknown type.
+                    if let Some(name_node) = child.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            scopes.bind(state.node_text(name_node), None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+
+    /// Infer a static type spelling from an initializer expression (`T{}`,
+    /// `&T{}`, `x.(T)`). Returns `None` for call expressions and unknown forms.
+    fn infer_expr_type(state: &ExtractionState, expr: TsNode<'_>) -> Option<String> {
+        let mut current = expr;
+        loop {
+            match current.kind() {
+                "parenthesized_expression" => {
+                    current = current.named_child(0)?;
+                }
+                "unary_expression" => {
+                    let op = current
+                        .child_by_field_name("operator")
+                        .map(|n| state.node_text(n));
+                    if matches!(op.as_deref(), Some("&" | "*")) {
+                        current = current.child_by_field_name("operand")?;
+                    } else {
+                        return None;
+                    }
+                }
+                "composite_literal" | "type_assertion_expression" => {
+                    let ty = current.child_by_field_name("type")?;
+                    return Self::extract_go_type_name(state, ty);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Collect named `expression_list` children into a vec.
+    fn named_list_items(list: TsNode<'_>) -> Vec<TsNode<'_>> {
+        let mut items = Vec::new();
+        let mut cursor = list.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.is_named() {
+                    items.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        items
+    }
+
+    /// Bind variables declared by a `short_var_declaration` (`a, b := ...`).
+    fn bind_short_var_decl(state: &ExtractionState, decl: TsNode<'_>, scopes: &mut GoScopes) {
+        let (Some(left), Some(right)) = (
+            decl.child_by_field_name("left"),
+            decl.child_by_field_name("right"),
+        ) else {
+            return;
+        };
+        let lhs = Self::named_list_items(left);
+        let rhs = Self::named_list_items(right);
+        // Handle `q, ok := x.(Querier)` where a single type assertion binds
+        // the asserted type to the first variable and bool to the second.
+        if lhs.len() == 2 && rhs.len() == 1 {
+            let inferred = Self::infer_expr_type(state, rhs[0]);
+            if lhs[0].kind() == "identifier" {
+                let is_assert =
+                    Self::unwrap_paren_node(rhs[0]).kind() == "type_assertion_expression";
+                scopes.bind(
+                    state.node_text(lhs[0]),
+                    if is_assert { inferred } else { None },
+                );
+            }
+            if lhs[1].kind() == "identifier" {
+                scopes.bind(state.node_text(lhs[1]), None);
+            }
+            return;
+        }
+        if lhs.len() == rhs.len() {
+            for (l, r) in lhs.into_iter().zip(rhs) {
+                if l.kind() == "identifier" {
+                    scopes.bind(state.node_text(l), Self::infer_expr_type(state, r));
+                }
+            }
+        } else {
+            for l in lhs {
+                if l.kind() == "identifier" {
+                    scopes.bind(state.node_text(l), None);
+                }
+            }
+        }
+    }
+
+    fn unwrap_paren_node(mut node: TsNode<'_>) -> TsNode<'_> {
+        while node.kind() == "parenthesized_expression" {
+            let Some(inner) = node.named_child(0) else {
+                break;
+            };
+            node = inner;
+        }
+        node
+    }
+
+    /// True if a `range_clause` or `receive_statement` uses `:=` declaration syntax.
+    fn is_short_decl_node(node: TsNode<'_>) -> bool {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                if cursor.node().kind() == ":=" {
+                    return true;
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        false
+    }
+
+    /// Shadow identifiers declared by `left` in a `range_clause` or `receive_statement`.
+    fn shadow_decl_list(state: &ExtractionState, node: TsNode<'_>, scopes: &mut GoScopes) {
+        if !Self::is_short_decl_node(node) {
+            return;
+        }
+        let Some(left) = node.child_by_field_name("left") else {
+            return;
+        };
+        for item in Self::named_list_items(left) {
+            if item.kind() == "identifier" {
+                scopes.bind(state.node_text(item), None);
+            }
+        }
+    }
+
+    fn collect_function_type_parameters(
+        state: &ExtractionState,
+        node: TsNode<'_>,
+        scopes: &mut GoScopes,
+    ) {
+        let Some(params) = node.child_by_field_name("type_parameters") else {
+            return;
+        };
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            let mut names = param.walk();
+            for name in param.children_by_field_name("name", &mut names) {
+                scopes.type_parameters.insert(state.node_text(name));
+            }
+        }
+    }
+
+    fn collect_receiver_type_parameters(
+        state: &ExtractionState,
+        receiver: TsNode<'_>,
+        scopes: &mut GoScopes,
+    ) {
+        let Some(mut ty) = receiver
+            .named_child(0)
+            .and_then(|param| param.child_by_field_name("type"))
+        else {
+            return;
+        };
+        if ty.kind() == "pointer_type" {
+            let Some(inner) = ty.named_child(0) else {
+                return;
+            };
+            ty = inner;
+        }
+        let Some(args) = ty.child_by_field_name("type_arguments") else {
+            return;
+        };
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            if let Some(name) = arg
+                .named_child(0)
+                .filter(|node| node.kind() == "type_identifier")
+            {
+                scopes.type_parameters.insert(state.node_text(name));
+            }
+        }
+    }
+
+    /// Build a receiver call target `Type[::field]*::Method` when the operand
+    /// root has a known static type. `[T]` denotes a type parameter whose
+    /// constraint method set is not resolved.
+    fn typed_selector_ref(
+        state: &ExtractionState,
+        selector: TsNode<'_>,
+        scopes: &GoScopes,
+    ) -> Option<String> {
+        let field = selector.child_by_field_name("field")?;
+        let method = state.node_text(field);
+        let mut current = selector.child_by_field_name("operand")?;
+        let mut fields = Vec::new();
+        let root_type = loop {
+            match current.kind() {
+                "parenthesized_expression" => {
+                    current = current.named_child(0)?;
+                }
+                "unary_expression" => {
+                    let op = current
+                        .child_by_field_name("operator")
+                        .map(|n| state.node_text(n));
+                    if matches!(op.as_deref(), Some("&" | "*")) {
+                        current = current.child_by_field_name("operand")?;
+                    } else {
+                        return None;
+                    }
+                }
+                "selector_expression" => {
+                    if fields.len() >= MAX_RECEIVER_CHAIN_DEPTH {
+                        return None;
+                    }
+                    let f = current.child_by_field_name("field")?;
+                    fields.push(state.node_text(f));
+                    current = current.child_by_field_name("operand")?;
+                }
+                "identifier" => {
+                    let root_name = state.node_text(current);
+                    break scopes.lookup(&root_name)?.to_string();
+                }
+                "composite_literal" | "type_assertion_expression" => {
+                    break Self::infer_expr_type(state, current)?;
+                }
+                _ => return None,
+            }
+        };
+        let mut ref_name = if scopes.type_parameters.contains(&root_type) {
+            format!("[{root_type}]")
+        } else {
+            root_type
+        };
+        for field in fields.into_iter().rev() {
+            ref_name.push_str("::");
+            ref_name.push_str(&field);
+        }
+        ref_name.push_str("::");
+        ref_name.push_str(&method);
+        Some(ref_name)
     }
 
     /// Extract type parameters (generics) from a function or method declaration.
@@ -1251,60 +1774,107 @@ impl GoExtractor {
     /// registry entries, handlers, middleware, or called generically are
     /// flagged as dead code (#148).
     fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
+        let mut scopes = GoScopes::new();
+        Self::extract_call_sites_with_scopes(state, node, fn_node_id, &mut scopes);
+    }
+
+    fn extract_call_sites_with_scopes(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        fn_node_id: &str,
+        scopes: &mut GoScopes,
+    ) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "call_expression" => {
-                        // Get the callee: either an identifier or a selector_expression.
-                        let callee = child.named_child(0);
-                        if let Some(callee) = callee {
-                            let callee_name = state.node_text(callee);
-                            // For selector calls (`pkg.Func()`, `recv.Method()`),
-                            // also emit the bare last segment — the qualifier is a
-                            // package alias or receiver variable that never matches
-                            // a node name, so cross-package calls would otherwise
-                            // produce no edge (#109; same as the Rust dot-call
-                            // fix for #74).
-                            if let Some(bare_name) = callee_name.rsplit('.').next() {
-                                if bare_name != callee_name {
-                                    state.unresolved_refs.push(UnresolvedRef {
-                                        from_node_id: fn_node_id.to_string(),
-                                        reference_name: bare_name.to_string(),
-                                        reference_kind: EdgeKind::Calls,
-                                        line: child.start_position().row as u32,
-                                        column: child.start_position().column as u32,
-                                        file_path: state.file_path.clone(),
-                                    });
-                                }
-                            }
-                            state.unresolved_refs.push(UnresolvedRef {
-                                from_node_id: fn_node_id.to_string(),
-                                reference_name: callee_name,
-                                reference_kind: EdgeKind::Calls,
-                                line: child.start_position().row as u32,
-                                column: child.start_position().column as u32,
-                                file_path: state.file_path.clone(),
-                            });
+                    "block"
+                    | "for_statement"
+                    | "expression_switch_statement"
+                    | "expression_case"
+                    | "default_case"
+                    | "communication_case" => {
+                        scopes.push();
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+                        scopes.pop();
+                    }
+                    "func_literal" => {
+                        scopes.push();
+                        if let Some(params) = child.child_by_field_name("parameters") {
+                            Self::bind_parameter_list(state, params, scopes);
                         }
-                        // Also recurse into the call expression for nested calls
-                        // and value-reference arguments.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::bind_result_parameters(state, child, scopes);
+                        if let Some(body) = child.child_by_field_name("body") {
+                            Self::extract_call_sites_with_scopes(state, body, fn_node_id, scopes);
+                        }
+                        scopes.pop();
+                    }
+                    "if_statement" => {
+                        scopes.push();
+                        if let Some(init) = child.child_by_field_name("initializer") {
+                            Self::visit_scoped_child(state, init, fn_node_id, scopes);
+                        }
+                        if let Some(cond) = child.child_by_field_name("condition") {
+                            Self::visit_scoped_child(state, cond, fn_node_id, scopes);
+                        }
+                        if let Some(cons) = child.child_by_field_name("consequence") {
+                            Self::visit_scoped_child(state, cons, fn_node_id, scopes);
+                        }
+                        if let Some(alt) = child.child_by_field_name("alternative") {
+                            Self::visit_scoped_child(state, alt, fn_node_id, scopes);
+                        }
+                        scopes.pop();
+                    }
+                    "for_clause" => {
+                        if let Some(init) = child.child_by_field_name("initializer") {
+                            Self::visit_scoped_child(state, init, fn_node_id, scopes);
+                        }
+                        if let Some(cond) = child.child_by_field_name("condition") {
+                            Self::visit_scoped_child(state, cond, fn_node_id, scopes);
+                        }
+                        if let Some(update) = child.child_by_field_name("update") {
+                            Self::visit_scoped_child(state, update, fn_node_id, scopes);
+                        }
+                    }
+                    "range_clause" | "receive_statement" => {
+                        if let Some(right) = child.child_by_field_name("right") {
+                            Self::visit_scoped_child(state, right, fn_node_id, scopes);
+                        }
+                        Self::shadow_decl_list(state, child, scopes);
+                    }
+                    "type_switch_statement" => {
+                        Self::visit_type_switch(state, child, fn_node_id, scopes);
+                    }
+                    "short_var_declaration" => {
+                        // Evaluate RHS in the enclosing scope before binding LHS.
+                        if let Some(right) = child.child_by_field_name("right") {
+                            Self::extract_call_sites_with_scopes(state, right, fn_node_id, scopes);
+                        }
+                        Self::bind_short_var_decl(state, child, scopes);
+                    }
+                    "var_spec" => {
+                        if let Some(value) = child.child_by_field_name("value") {
+                            Self::extract_call_sites_with_scopes(state, value, fn_node_id, scopes);
+                        }
+                        Self::bind_var_spec(state, child, scopes);
+                    }
+                    "call_expression" => {
+                        Self::visit_call_expression(state, child, fn_node_id, scopes);
                     }
                     // `argument_list` — a bare `identifier` or `selector_expression`
                     // passed as an argument is a function/value reference
                     // (`mux.HandleFunc("GET /x", HandleX)`), not a call.
                     "argument_list" => {
                         Self::extract_value_refs_from_list(state, child, fn_node_id);
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
                     }
                     // `literal_element` — a bare identifier/selector inside a
                     // composite or slice literal (`[]func(){applyA, applyB}`,
                     // struct field values) is a value reference.
                     "literal_element" => {
                         Self::extract_value_ref(state, child, fn_node_id);
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
                     }
                     // `generic_type` — a generic instantiation such as
                     // `slices2.Distinct[int]` mis-parses as a type (and a
@@ -1313,19 +1883,236 @@ impl GoExtractor {
                     // reference to the base name to keep the target alive.
                     "generic_type" => {
                         Self::extract_generic_base_ref(state, child, fn_node_id);
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
                     }
                     _ => {
                         // Recurse into everything else, including function
                         // literals — a function called only inside a closure
                         // (goroutine, handler) is still very much alive.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
                     }
                 }
                 if !cursor.goto_next_sibling() {
                     break;
                 }
             }
+        }
+    }
+
+    /// Visit a single AST node directly through the scoped call-site rules.
+    fn visit_scoped_child(
+        state: &mut ExtractionState,
+        child: TsNode<'_>,
+        fn_node_id: &str,
+        scopes: &mut GoScopes,
+    ) {
+        match child.kind() {
+            "short_var_declaration" => {
+                if let Some(right) = child.child_by_field_name("right") {
+                    Self::extract_call_sites_with_scopes(state, right, fn_node_id, scopes);
+                }
+                Self::bind_short_var_decl(state, child, scopes);
+            }
+            "var_spec" => {
+                if let Some(value) = child.child_by_field_name("value") {
+                    Self::extract_call_sites_with_scopes(state, value, fn_node_id, scopes);
+                }
+                Self::bind_var_spec(state, child, scopes);
+            }
+            "block" => {
+                scopes.push();
+                Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+                scopes.pop();
+            }
+            "if_statement" => {
+                scopes.push();
+                if let Some(init) = child.child_by_field_name("initializer") {
+                    Self::visit_scoped_child(state, init, fn_node_id, scopes);
+                }
+                if let Some(cond) = child.child_by_field_name("condition") {
+                    Self::visit_scoped_child(state, cond, fn_node_id, scopes);
+                }
+                if let Some(cons) = child.child_by_field_name("consequence") {
+                    Self::visit_scoped_child(state, cons, fn_node_id, scopes);
+                }
+                if let Some(alt) = child.child_by_field_name("alternative") {
+                    Self::visit_scoped_child(state, alt, fn_node_id, scopes);
+                }
+                scopes.pop();
+            }
+            "call_expression" => {
+                Self::visit_call_expression(state, child, fn_node_id, scopes);
+            }
+            _ => {
+                Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+            }
+        }
+    }
+
+    /// Emit typed-receiver, bare-name, and selector refs for a `call_expression`,
+    /// placed at the exact same `(line, column)` so the resolver suppresses the
+    /// untyped siblings when the typed ref resolves (#132).
+    fn visit_call_expression(
+        state: &mut ExtractionState,
+        child: TsNode<'_>,
+        fn_node_id: &str,
+        scopes: &mut GoScopes,
+    ) {
+        let callee = child
+            .child_by_field_name("function")
+            .or_else(|| child.named_child(0));
+        if let Some(callee) = callee {
+            let line = child.start_position().row as u32;
+            let column = child.start_position().column as u32;
+            if callee.kind() == "selector_expression" {
+                if let Some(typed_ref) = Self::typed_selector_ref(state, callee, scopes) {
+                    let is_type_parameter = typed_ref.starts_with('[');
+                    state.unresolved_refs.push(UnresolvedRef {
+                        from_node_id: fn_node_id.to_string(),
+                        reference_name: typed_ref,
+                        reference_kind: EdgeKind::Calls,
+                        line,
+                        column,
+                        file_path: state.file_path.clone(),
+                    });
+                    if is_type_parameter {
+                        // Keep the unresolved call without loose sibling refs that
+                        // could bind it to a package method of the same name.
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+                        return;
+                    }
+                }
+            }
+            let callee_name = state.node_text(callee);
+            if let Some(bare_name) = callee_name.rsplit('.').next() {
+                if bare_name != callee_name {
+                    state.unresolved_refs.push(UnresolvedRef {
+                        from_node_id: fn_node_id.to_string(),
+                        reference_name: bare_name.to_string(),
+                        reference_kind: EdgeKind::Calls,
+                        line,
+                        column,
+                        file_path: state.file_path.clone(),
+                    });
+                }
+            }
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: fn_node_id.to_string(),
+                reference_name: callee_name,
+                reference_kind: EdgeKind::Calls,
+                line,
+                column,
+                file_path: state.file_path.clone(),
+            });
+        }
+        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+    }
+
+    fn visit_type_switch(
+        state: &mut ExtractionState,
+        switch_node: TsNode<'_>,
+        fn_node_id: &str,
+        scopes: &mut GoScopes,
+    ) {
+        scopes.push();
+        if let Some(init) = switch_node.child_by_field_name("initializer") {
+            Self::visit_scoped_child(state, init, fn_node_id, scopes);
+        }
+        if let Some(value) = switch_node.child_by_field_name("value") {
+            Self::visit_scoped_child(state, value, fn_node_id, scopes);
+        }
+        let alias_name = switch_node
+            .child_by_field_name("alias")
+            .map(Self::named_list_items)
+            .and_then(|items| {
+                if items.len() == 1 && items[0].kind() == "identifier" {
+                    Some(state.node_text(items[0]))
+                } else {
+                    None
+                }
+            });
+        let mut cursor = switch_node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                match child.kind() {
+                    "type_case" => {
+                        scopes.push();
+                        if let Some(alias) = &alias_name {
+                            let mut case_types = Vec::new();
+                            let mut inner = child.walk();
+                            if inner.goto_first_child() {
+                                loop {
+                                    if inner.field_name() == Some("type") && inner.node().is_named()
+                                    {
+                                        case_types.push(inner.node());
+                                    }
+                                    if !inner.goto_next_sibling() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let bound = if case_types.len() == 1 {
+                                Self::extract_go_type_name(state, case_types[0])
+                            } else {
+                                None
+                            };
+                            scopes.bind(alias.clone(), bound);
+                        }
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+                        scopes.pop();
+                    }
+                    "default_case" => {
+                        scopes.push();
+                        if let Some(alias) = &alias_name {
+                            scopes.bind(alias.clone(), None);
+                        }
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+                        scopes.pop();
+                    }
+                    _ => {}
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        scopes.pop();
+    }
+
+    /// Bind variables declared by a local `var_spec` (`var q Querier`,
+    /// `var q = noopQuerier{}`).
+    fn bind_var_spec(state: &ExtractionState, spec: TsNode<'_>, scopes: &mut GoScopes) {
+        let mut names = Vec::new();
+        let mut cursor = spec.walk();
+        if cursor.goto_first_child() {
+            loop {
+                if cursor.field_name() == Some("name") && cursor.node().kind() == "identifier" {
+                    names.push(cursor.node());
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        if let Some(ty) = spec.child_by_field_name("type") {
+            let type_name = Self::extract_go_type_name(state, ty);
+            for name in names {
+                scopes.bind(state.node_text(name), type_name.clone());
+            }
+            return;
+        }
+        if let Some(value) = spec.child_by_field_name("value") {
+            let rhs = Self::named_list_items(value);
+            if names.len() == rhs.len() {
+                for (name, expr) in names.into_iter().zip(rhs) {
+                    scopes.bind(state.node_text(name), Self::infer_expr_type(state, expr));
+                }
+                return;
+            }
+        }
+        for name in names {
+            scopes.bind(state.node_text(name), None);
         }
     }
 

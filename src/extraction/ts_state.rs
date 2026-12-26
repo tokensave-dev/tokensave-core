@@ -54,6 +54,10 @@ pub(crate) struct ExtractionState {
     /// Import aliases of a Python file and references that need them. Other
     /// extractors leave it empty.
     pub(crate) python_import_sites: PythonImportSites,
+    /// Seen node IDs for Go interface methods so same-line duplicates are
+    /// disambiguated in O(1) instead of scanning `nodes`. Other extractors
+    /// leave it empty.
+    pub(crate) go_interface_method_ids: HashSet<String>,
     /// Current Ruby visibility mode inside a class/module body (private/protected/
     /// public switches). Other extractors leave it at the default Pub.
     #[cfg(feature = "lang-ruby")]
@@ -176,6 +180,7 @@ impl ExtractionState {
             class_depth: 0,
             python_class_attrs: Vec::new(),
             python_import_sites: PythonImportSites::default(),
+            go_interface_method_ids: HashSet::new(),
             #[cfg(feature = "lang-ruby")]
             visibility_mode: Visibility::Pub,
             #[cfg(feature = "lang-ruby")]

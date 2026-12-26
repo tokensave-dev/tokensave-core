@@ -27,6 +27,9 @@ const C_EXTRACTION_REVISION: &str = "1";
 const PYTHON_IMPORT_METADATA: &str = "python_import_revision";
 // Re-extract Python files for the imports that references go through (#131).
 const PYTHON_IMPORT_REVISION: &str = "1";
+const GO_EXTRACTION_METADATA: &str = "go_extraction_revision";
+// Re-extract Go files for interface methods and typed receivers (#132).
+const GO_EXTRACTION_REVISION: &str = "1";
 const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
 // Re-extract JavaScript files for their base classes (#135).
 const JS_EXTRACTION_REVISION: &str = "1";
@@ -990,7 +993,10 @@ impl TokenSave {
             // cloning it into its caches; the remaining peak here is
             // `all_nodes` itself (#306).
             let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
-            let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+            let go_embeds = crate::resolution::go_embeds_from_refs(&all_unresolved);
+            let resolver = ReferenceResolver::from_nodes(&all_nodes)
+                .with_rust_crates(rust_crates)
+                .with_go_embeds(go_embeds);
             caches_span.add_rows(all_nodes.len() as u64, 0);
             caches_span.finish();
             crate::memstats::record("index:resolve:build_caches");
@@ -1163,6 +1169,9 @@ impl TokenSave {
             .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
             .await?;
         self.db
+            .set_metadata(GO_EXTRACTION_METADATA, GO_EXTRACTION_REVISION)
+            .await?;
+        self.db
             .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
             .await?;
         self.db
@@ -1230,6 +1239,27 @@ impl TokenSave {
                 eprintln!("[tokensave] failed to load config to record indexed version: {e}");
             }
         }
+    }
+
+    /// Records whether re-extracting (or removing) a Go file changed its
+    /// typed-receiver resolution surface (embedded-interface `extends` edges,
+    /// `type_alias` targets, struct `field` types, and imports when any of
+    /// those exist) (#132). Must run before the file's stored nodes and refs
+    /// are deleted.
+    async fn touch_go_surface(
+        &self,
+        touched: &mut TouchedSet,
+        path: &str,
+        new_nodes: &[Node],
+        new_unresolved: &[UnresolvedRef],
+    ) -> Result<()> {
+        if !crate::resolution::is_go(path) {
+            return Ok(());
+        }
+        let old = self.db.go_surface_by_file(path).await?;
+        let new = crate::resolution::go_surface(new_nodes, new_unresolved);
+        touched.touch_go_surface(&old, &new);
+        Ok(())
     }
 
     /// Records whether re-extracting (or removing, with no `new_nodes`) a Java
@@ -1782,6 +1812,7 @@ impl TokenSave {
                     touched.touch_file(&path);
                     touched.touch_nodes(&self.db.touched_nodes_by_file(&path).await?);
                     self.touch_java_surface(&mut touched, &path, &[]).await?;
+                    self.touch_go_surface(&mut touched, &path, &[], &[]).await?;
                     self.db.delete_file(&path).await?;
                     continue;
                 }
@@ -1796,6 +1827,7 @@ impl TokenSave {
                 }
                 touched.touch_nodes(&old);
                 self.touch_java_surface(&mut touched, &path, &[]).await?;
+                self.touch_go_surface(&mut touched, &path, &[], &[]).await?;
                 self.db.delete_file(&path).await?;
             }
         }
@@ -1808,6 +1840,8 @@ impl TokenSave {
             touched.touch_file(&record.path);
             touched.touch_nodes(&self.db.touched_nodes_by_file(&record.path).await?);
             self.touch_java_surface(&mut touched, &record.path, &[])
+                .await?;
+            self.touch_go_surface(&mut touched, &record.path, &[], &[])
                 .await?;
             self.db.delete_file(&record.path).await?;
             self.db.upsert_file(&record).await?;
@@ -1859,6 +1893,13 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
+            self.touch_go_surface(
+                &mut touched,
+                &file_path,
+                &result.nodes,
+                &result.unresolved_refs,
+            )
+            .await?;
             self.db.delete_nodes_by_file(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
@@ -1922,7 +1963,17 @@ impl TokenSave {
             let rust_crates_changed = self.rust_crates_changed(&rust_crates).await?;
             let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
             touched.follow_python_imports(&all_nodes);
-            let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+            let go_embeds = if all_nodes
+                .iter()
+                .any(|node| crate::resolution::is_go(&node.file_path))
+            {
+                self.db.get_go_extends_refs().await?
+            } else {
+                HashMap::new()
+            };
+            let resolver = ReferenceResolver::from_nodes(&all_nodes)
+                .with_rust_crates(rust_crates)
+                .with_go_embeds(go_embeds);
             touched.follow_js_reexports(&resolver);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
@@ -2208,6 +2259,21 @@ impl TokenSave {
                     .extractor_for_file(path)
                     .is_some_and(|extractor| extractor.language_name() == "Python")
         };
+        // The same applies to Go files (#132).
+        let backfill_go = !branch_transition
+            && self
+                .db
+                .get_metadata(GO_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(GO_EXTRACTION_REVISION);
+        let legacy_go = |path: &str| {
+            backfill_go
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "Go")
+        };
         // The same applies to JavaScript files.
         let backfill_js = !branch_transition
             && self
@@ -2280,6 +2346,7 @@ impl TokenSave {
                         || legacy_java(path)
                         || legacy_c(path)
                         || legacy_python(path)
+                        || legacy_go(path)
                         || legacy_js(path)
                         || legacy_rust(path)
                         || (detection_changed && detection_can_change(path))
@@ -2359,6 +2426,7 @@ impl TokenSave {
                         && !legacy_java(path)
                         && !legacy_c(path)
                         && !legacy_python(path)
+                        && !legacy_go(path)
                         && !legacy_js(path)
                         && !legacy_rust(path)
                     {
@@ -2499,6 +2567,7 @@ impl TokenSave {
             ruby_changed |= template_changes_reopenings(path, &old_nodes, &[]);
             touched.touch_nodes(&old_nodes);
             self.touch_java_surface(&mut touched, path, &[]).await?;
+            self.touch_go_surface(&mut touched, path, &[], &[]).await?;
             self.db.delete_file(path).await?;
         }
 
@@ -2520,6 +2589,8 @@ impl TokenSave {
                 let old_nodes = self.db.touched_nodes_by_file(&record.path).await?;
                 touched.touch_nodes(&old_nodes);
                 self.touch_java_surface(&mut touched, &record.path, &[])
+                    .await?;
+                self.touch_go_surface(&mut touched, &record.path, &[], &[])
                     .await?;
                 self.db.delete_file(&record.path).await?;
             }
@@ -2586,6 +2657,13 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
+            self.touch_go_surface(
+                &mut touched,
+                &file_path,
+                &result.nodes,
+                &result.unresolved_refs,
+            )
+            .await?;
             self.db.delete_nodes_by_file(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
@@ -2670,9 +2748,18 @@ impl TokenSave {
                 crate::memstats::set_graph_nodes(all_nodes.len() as u64);
                 crate::memstats::record("sync:resolve:load_nodes");
                 touched.follow_python_imports(&all_nodes);
+                let go_embeds = if all_nodes
+                    .iter()
+                    .any(|node| crate::resolution::is_go(&node.file_path))
+                {
+                    self.db.get_go_extends_refs().await?
+                } else {
+                    HashMap::new()
+                };
                 let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
-                let resolver =
-                    ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+                let resolver = ReferenceResolver::from_nodes(&all_nodes)
+                    .with_rust_crates(rust_crates)
+                    .with_go_embeds(go_embeds);
                 touched.follow_js_reexports(&resolver);
                 caches_span.add_rows(all_nodes.len() as u64, 0);
                 caches_span.finish();
@@ -2758,6 +2845,11 @@ impl TokenSave {
         if backfill_python {
             self.db
                 .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
+                .await?;
+        }
+        if backfill_go {
+            self.db
+                .set_metadata(GO_EXTRACTION_METADATA, GO_EXTRACTION_REVISION)
                 .await?;
         }
         if backfill_js {

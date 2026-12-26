@@ -123,6 +123,7 @@ pub struct TouchedSet {
     /// Names introduced by `use ... as name` in the touched nodes.
     import_aliases: HashSet<String>,
     csharp_changed: bool,
+    go_surface_changed: bool,
     java_changed: bool,
     python: TouchedPython,
     /// Barrel files that transitively re-export any file touched this sync.
@@ -148,6 +149,15 @@ impl TouchedSet {
     /// rebind calls in files that name none of the changed declarations.
     pub(crate) fn touch_java_surface(&mut self, old: &[String], new: &[String]) {
         self.java_changed |= old != new;
+    }
+
+    /// Records a Go file's resolution surface (embedded-interface `extends`
+    /// edges, `type_alias` targets, struct `field` types, and imports when any
+    /// of those exist) before and after this sync. When it changes, Go
+    /// typed-receiver calls are re-attempted so indirect aliases, field chains,
+    /// and transitive interface embeddings stay consistent (#132).
+    pub(crate) fn touch_go_surface(&mut self, old: &[String], new: &[String]) {
+        self.go_surface_changed |= old != new;
     }
 
     /// Records the import surface of a Python file before and after this sync
@@ -215,6 +225,9 @@ impl TouchedSet {
                 && super::resolver::xaml_reference_name(file_path, reference_name)
                     .and_then(|name| name.split_once("::"))
                     .is_some_and(|(_, member)| member.contains('.')))
+            || (self.go_surface_changed
+                && super::resolver::is_go(file_path)
+                && reference_name.contains("::"))
             || (super::has_typed_receiver_refs(file_path)
                 && reference_name.contains("::")
                 && reference_name.split("::").any(|seg| {
@@ -223,7 +236,13 @@ impl TouchedSet {
                         .strip_prefix(super::CSHARP_SIMPLE_NAME_ROOT)
                         .unwrap_or(seg);
                     let (seg, _) = super::resolver::split_swift_call_selector(seg);
-                    self.names.contains(seg.trim_end_matches("()"))
+                    let seg = seg.trim_end_matches("()");
+                    let seg = if super::resolver::is_go(file_path) {
+                        seg.rsplit('.').next().unwrap_or(seg)
+                    } else {
+                        seg
+                    };
+                    self.names.contains(seg)
                 }))
             || (super::resolver::lang_from_path(file_path) == "rust"
                 && super::resolver::path_type(reference_name).is_some_and(|name| {

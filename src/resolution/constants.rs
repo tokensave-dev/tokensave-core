@@ -43,6 +43,13 @@ pub(super) const MAX_SCOPE_OWNER_DEPTH: usize = 16;
 /// The receiver segment `Self` in a `Self::Name` path.
 pub(super) const SELF_TYPE: &str = "Self";
 
+/// `resolved_by` tag of a Go call resolved through its receiver's static type.
+pub(super) const GO_TYPED: &str = "go-typed-receiver";
+
+/// Maximum embedded-interface / type-alias traversal depth for Go typed
+/// receivers to guard against cyclic declarations.
+pub(super) const GO_MAX_EMBED_DEPTH: usize = 32;
+
 /// `resolved_by` tag of a Swift call resolved through its receiver's inferred
 /// static type or explicit type qualifier.
 pub(super) const SWIFT_TYPED: &str = "swift-typed-receiver";

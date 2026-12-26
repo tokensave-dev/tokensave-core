@@ -1116,6 +1116,8 @@ impl Database {
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name. A Python import that binds
     /// another name than the declaration's keeps its statement too.
+    /// Go struct methods, fields and type aliases keep theirs so typed
+    /// receiver resolution can match receivers, field chains and aliases (#132).
     /// A JavaScript or TypeScript class that is assigned (`module.exports = class {}`)
     /// or extends a base keeps its bounded declaration signature (`extends ...`).
     /// JS-family `const`, `export`, and `use` nodes keep their signatures so
@@ -1153,6 +1155,9 @@ impl Database {
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'use'
                               AND signature LIKE 'import%static%'
+                         THEN signature
+                         WHEN file_path LIKE '%.go'
+                              AND kind IN ('struct_method', 'field', 'type_alias')
                          THEN signature
                          WHEN kind = 'class'
                               AND (signature LIKE '%=%class%' OR signature LIKE '%extends%')
@@ -1299,6 +1304,70 @@ impl Database {
                 &row.get::<String>(1).unwrap_or_default(),
                 signature.as_deref(),
             ));
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Sorted Go resolution surface of one file's stored rows (#132); compare
+    /// with [`crate::resolution::go_surface`] of the re-extracted output.
+    pub(crate) async fn go_surface_by_file(&self, file_path: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let mut extends_rows = self
+            .conn()
+            .query(
+                "SELECT n.qualified_name, u.reference_name
+                 FROM unresolved_refs u
+                 JOIN nodes n ON n.id = u.from_node_id
+                 WHERE u.reference_kind = 'extends'
+                   AND u.file_path = ?1",
+                params![file_path],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Go extends surface for {file_path}: {e}"),
+                operation: "go_surface_by_file".to_string(),
+            })?;
+        while let Ok(Some(row)) = extends_rows.next().await {
+            let owner_qn = row.get::<String>(0).unwrap_or_default();
+            let target = row.get::<String>(1).unwrap_or_default();
+            out.push(format!("e\0{owner_qn}\0{target}"));
+        }
+
+        let mut node_rows = self
+            .conn()
+            .query(
+                "SELECT kind, name, qualified_name, signature
+                 FROM nodes
+                 WHERE file_path = ?1
+                   AND kind IN ('type_alias', 'field', 'use')",
+                params![file_path],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Go type surface for {file_path}: {e}"),
+                operation: "go_surface_by_file".to_string(),
+            })?;
+        let mut imports = Vec::new();
+        while let Ok(Some(row)) = node_rows.next().await {
+            let Ok(kind) = row.get::<String>(0).unwrap_or_default().parse::<NodeKind>() else {
+                continue;
+            };
+            if kind == NodeKind::Use {
+                let name = row.get::<String>(1).unwrap_or_default();
+                imports.push(format!("u\0{name}"));
+                continue;
+            }
+            let qualified_name = row.get::<String>(2).unwrap_or_default();
+            let signature = row.get::<Option<String>>(3).ok().flatten();
+            if let Some(key) =
+                crate::resolution::go_surface_type_key(&kind, &qualified_name, signature.as_deref())
+            {
+                out.push(key);
+            }
+        }
+        if !out.is_empty() {
+            out.extend(imports);
         }
         out.sort_unstable();
         Ok(out)

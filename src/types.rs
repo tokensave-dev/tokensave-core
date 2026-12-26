@@ -549,11 +549,13 @@ pub enum ResolvedBy {
     CsharpTypedReceiver = 17,
     /// A Swift call through a receiver of known type.
     SwiftTypedReceiver = 18,
+    /// A Go call through a receiver of known type.
+    GoTypedReceiver = 19,
 }
 
 impl ResolvedBy {
     /// Every variant, in code order.
-    pub const ALL: [ResolvedBy; 18] = [
+    pub const ALL: [ResolvedBy; 19] = [
         ResolvedBy::ExactMatch,
         ResolvedBy::ExactMatchScored,
         ResolvedBy::QualifiedMatch,
@@ -572,6 +574,7 @@ impl ResolvedBy {
         ResolvedBy::WinFormsEvent,
         ResolvedBy::CsharpTypedReceiver,
         ResolvedBy::SwiftTypedReceiver,
+        ResolvedBy::GoTypedReceiver,
     ];
 
     /// The resolver's name for this path, as `ResolvedRef::resolved_by` holds it.
@@ -596,6 +599,7 @@ impl ResolvedBy {
             ResolvedBy::WinFormsEvent => "winforms-event",
             ResolvedBy::CsharpTypedReceiver => "csharp-typed-receiver",
             ResolvedBy::SwiftTypedReceiver => "swift-typed-receiver",
+            ResolvedBy::GoTypedReceiver => "go-typed-receiver",
         }
     }
 
@@ -641,6 +645,7 @@ impl ResolvedBy {
                 | ResolvedBy::RubyConstantReceiver
                 | ResolvedBy::RailsRoute
                 | ResolvedBy::GdscriptTypedReceiver
+                | ResolvedBy::GoTypedReceiver
                 | ResolvedBy::RelativeImport
                 | ResolvedBy::WinFormsEvent
         )

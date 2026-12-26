@@ -9,8 +9,9 @@ use crate::resolution::simple_ref_name;
 
 impl Database {
     /// The typed-receiver call refs (`Bus::again()::subscribe`, #597;
-    /// `Factory::Create()::Write`, #642): `calls` refs from `.gd` and `.cs`
-    /// files whose name holds a `::` type expression. A small slice of the table, read before an incremental
+    /// `Factory::Create()::Write`, #642; `Querier::Select`, #132): `calls` refs
+    /// from `.gd`, `.cs`, and `.go` files whose name holds a `::` type
+    /// expression. A small slice of the table, read before an incremental
     /// resolution to find the call sites whose existing edges may be stale.
     pub async fn get_gdscript_typed_refs(&self) -> Result<Vec<UnresolvedRef>> {
         let mut rows = self
@@ -19,7 +20,7 @@ impl Database {
                 "SELECT from_node_id, reference_name, line, col, file_path
                  FROM unresolved_refs
                  WHERE reference_kind = 'calls'
-                   AND (file_path LIKE '%.gd' OR file_path LIKE '%.cs')
+                   AND (file_path LIKE '%.gd' OR file_path LIKE '%.cs' OR file_path LIKE '%.go')
                    AND instr(reference_name, '::') > 0",
                 (),
             )
@@ -38,6 +39,34 @@ impl Database {
                 column: row.get::<u32>(3).unwrap_or(0),
                 file_path: row.get::<String>(4).unwrap_or_default(),
             });
+        }
+        Ok(out)
+    }
+
+    /// Embedded-interface `extends` references recorded for Go files, keyed by
+    /// enclosing type node ID. Used during resolution to follow promoted
+    /// interface methods (#132).
+    pub async fn get_go_extends_refs(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT from_node_id, reference_name
+                 FROM unresolved_refs
+                 WHERE reference_kind = 'extends'
+                   AND file_path LIKE '%.go'
+                 ORDER BY file_path, line, col, reference_name",
+                (),
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Go extends refs: {e}"),
+                operation: "get_go_extends_refs".to_string(),
+            })?;
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        while let Ok(Some(row)) = rows.next().await {
+            let from_id = row.get::<String>(0).unwrap_or_default();
+            let target_name = row.get::<String>(1).unwrap_or_default();
+            out.entry(from_id).or_default().push(target_name);
         }
         Ok(out)
     }

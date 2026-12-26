@@ -4,19 +4,25 @@ use std::path::Path;
 
 mod cpp;
 mod frameworks;
+mod go;
 mod java;
 mod js_classes;
 mod python_imports;
 mod rust_modules;
 
+pub(crate) use go::go_embeds_from_refs;
+pub(crate) use go::go_surface;
+pub(crate) use go::go_surface_type_key;
+pub use go::is_go;
 pub(super) use python_imports::{imports, module_path, Import};
 pub(super) use rust_modules::{import_aliases, path_type};
 
 use super::constants::{
-    CONFIDENCE_FLOOR, DIRECTORY_MODULE_STEMS, MAX_SCOPE_OWNER_DEPTH, RELATIVE_PATH_SEGMENTS,
-    RUST_EXTERNAL_ROOTS, SAME_FILE_BLOCKLIST_CONFIDENCE, SCORED_MATCH_CONFIDENCE, SELF_RECEIVERS,
-    SELF_TYPE, SWIFT_MAX_INHERITANCE_DEPTH, SWIFT_PACKAGE_MANIFEST, SWIFT_SPM_SOURCES_DIR,
-    SWIFT_SPM_TESTS_DIR, SWIFT_STDLIB_METHODS, SWIFT_TYPED,
+    CONFIDENCE_FLOOR, DIRECTORY_MODULE_STEMS, GO_MAX_EMBED_DEPTH, GO_TYPED, MAX_SCOPE_OWNER_DEPTH,
+    RELATIVE_PATH_SEGMENTS, RUST_EXTERNAL_ROOTS, SAME_FILE_BLOCKLIST_CONFIDENCE,
+    SCORED_MATCH_CONFIDENCE, SELF_RECEIVERS, SELF_TYPE, SWIFT_MAX_INHERITANCE_DEPTH,
+    SWIFT_PACKAGE_MANIFEST, SWIFT_SPM_SOURCES_DIR, SWIFT_SPM_TESTS_DIR, SWIFT_STDLIB_METHODS,
+    SWIFT_TYPED,
 };
 use super::rust_crates::RustCrates;
 use crate::extraction::is_vue_option_member;
@@ -323,13 +329,14 @@ pub fn is_swift(path: &str) -> bool {
 }
 
 /// True when a file's `calls` refs holding `::` are typed-receiver type
-/// expressions (`Type[::step]*::method`): `GDScript` (#597), C# (#642), and Swift.
+/// expressions (`Type[::step]*::method`): `GDScript` (#597), C# (#642), Swift,
+/// and Go (#132).
 pub fn has_typed_receiver_refs(path: &str) -> bool {
-    is_gdscript(path) || is_csharp(path) || is_swift(path)
+    is_gdscript(path) || is_csharp(path) || is_swift(path) || is_go(path)
 }
 
 fn is_typed_receiver_tag(tag: &str) -> bool {
-    tag == GDSCRIPT_TYPED || tag == CSHARP_TYPED || tag == SWIFT_TYPED
+    tag == GDSCRIPT_TYPED || tag == CSHARP_TYPED || tag == SWIFT_TYPED || tag == GO_TYPED
 }
 
 /// A call site: caller, file, line, column, and the method's bare name.
@@ -864,6 +871,7 @@ pub struct ReferenceResolver<'a> {
     /// holding an indexed `Package.swift`. Only `Sources/<Target>/` and
     /// `Tests/<Target>/` directly below one of these are `SwiftPM` targets.
     swift_package_roots: HashSet<&'a str>,
+    go: go::GoIndex<'a>,
     java: java::JavaIndex<'a>,
     python: python_imports::PythonModules<'a>,
     js_classes: js_classes::JsClasses<'a>,
@@ -887,6 +895,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut ruby_constant_bindings: HashMap<&'a str, Vec<&'a Node>> = HashMap::new();
         let mut suffix_cache: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
+        let mut go = go::GoIndex::default();
         let mut java = java::JavaIndex::default();
         let mut python = python_imports::PythonModules::default();
         let mut js_classes = js_classes::JsClasses::default();
@@ -908,6 +917,7 @@ impl<'a> ReferenceResolver<'a> {
         });
 
         for &node in &ordered {
+            go.insert(node);
             java.insert(node);
             python.insert(node);
             js_classes.insert(node);
@@ -1033,6 +1043,7 @@ impl<'a> ReferenceResolver<'a> {
             go_import_qualifiers,
             swift_package_roots: swift_package_roots(&file_nodes),
             file_nodes,
+            go,
             java,
             python,
             js_classes,
@@ -1045,6 +1056,13 @@ impl<'a> ReferenceResolver<'a> {
     /// Limits Rust references to the crates that the caller's crate can use.
     pub(crate) fn with_rust_crates(mut self, rust_crates: RustCrates) -> Self {
         self.rust_crates = rust_crates;
+        self
+    }
+
+    /// Provides embedded-interface `extends` edges for Go typed-receiver
+    /// resolution (#132).
+    pub(crate) fn with_go_embeds(mut self, embeds: HashMap<String, Vec<String>>) -> Self {
+        self.go.set_embeds(embeds);
         self
     }
 
@@ -1175,6 +1193,14 @@ impl<'a> ReferenceResolver<'a> {
             && uref.reference_name.contains("::")
         {
             return self.try_swift_typed_match(uref);
+        }
+
+        // Go typed-receiver calls (#132), same contract as GDScript and C#.
+        if uref.reference_kind == EdgeKind::Calls
+            && is_go(&uref.file_path)
+            && uref.reference_name.contains("::")
+        {
+            return self.try_go_typed_match(uref);
         }
 
         // C# member reads through a typed receiver (#637): `Type::Member`

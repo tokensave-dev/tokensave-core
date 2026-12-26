@@ -10,9 +10,12 @@ mod touched_python;
 mod variants;
 
 pub use js_specifier::relative_module_candidates;
+pub(crate) use resolver::go_embeds_from_refs;
+pub(crate) use resolver::go_surface;
+pub(crate) use resolver::go_surface_type_key;
 pub(crate) use resolver::target_ref_name;
 pub use resolver::{
-    csharp_type_name, has_typed_receiver_refs, is_csharp, is_gdscript, simple_ref_name,
+    csharp_type_name, has_typed_receiver_refs, is_csharp, is_gdscript, is_go, simple_ref_name,
     ReferenceResolver, CSHARP_SIMPLE_NAME_ROOT,
 };
 pub(crate) use rust_crates::RustCrates;
