@@ -159,7 +159,7 @@ impl<'a> ReferenceResolver<'a> {
         let root = segments.next()?;
         let mut steps: Vec<&str> = segments.collect();
         let method = steps.pop()?;
-        if root.is_empty() || method.is_empty() {
+        if root.is_empty() || root.starts_with('[') || method.is_empty() {
             return None;
         }
 

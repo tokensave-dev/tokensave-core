@@ -2,6 +2,7 @@
 ///
 /// Parses Go source files and emits nodes and edges for the code graph.
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
@@ -23,12 +24,14 @@ const MAX_RECEIVER_CHAIN_DEPTH: usize = 8;
 #[derive(Default)]
 struct GoScopes {
     frames: Vec<HashMap<String, Option<String>>>,
+    type_parameters: HashSet<String>,
 }
 
 impl GoScopes {
     fn new() -> Self {
         Self {
             frames: vec![HashMap::new()],
+            type_parameters: HashSet::new(),
         }
     }
 
@@ -442,6 +445,7 @@ impl GoExtractor {
         // Extract call sites from the function body with parameter receiver types.
         if let Some(body) = find_child_by_kind(node, "block") {
             let mut scopes = GoScopes::new();
+            Self::collect_function_type_parameters(state, node, &mut scopes);
             if let Some(params) = node.child_by_field_name("parameters") {
                 Self::bind_parameter_list(state, params, &mut scopes);
             }
@@ -516,6 +520,7 @@ impl GoExtractor {
         if let Some(body) = find_child_by_kind(node, "block") {
             let mut scopes = GoScopes::new();
             if let Some(receiver) = node.child_by_field_name("receiver") {
+                Self::collect_receiver_type_parameters(state, receiver, &mut scopes);
                 Self::bind_parameter_list(state, receiver, &mut scopes);
             }
             if let Some(params) = node.child_by_field_name("parameters") {
@@ -1580,8 +1585,57 @@ impl GoExtractor {
         }
     }
 
-    /// Build a typed-receiver call target `Type[::field]*::Method` for a
-    /// `selector_expression` call when the operand root has a known static type.
+    fn collect_function_type_parameters(
+        state: &ExtractionState,
+        node: TsNode<'_>,
+        scopes: &mut GoScopes,
+    ) {
+        let Some(params) = node.child_by_field_name("type_parameters") else {
+            return;
+        };
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            let mut names = param.walk();
+            for name in param.children_by_field_name("name", &mut names) {
+                scopes.type_parameters.insert(state.node_text(name));
+            }
+        }
+    }
+
+    fn collect_receiver_type_parameters(
+        state: &ExtractionState,
+        receiver: TsNode<'_>,
+        scopes: &mut GoScopes,
+    ) {
+        let Some(mut ty) = receiver
+            .named_child(0)
+            .and_then(|param| param.child_by_field_name("type"))
+        else {
+            return;
+        };
+        if ty.kind() == "pointer_type" {
+            let Some(inner) = ty.named_child(0) else {
+                return;
+            };
+            ty = inner;
+        }
+        let Some(args) = ty.child_by_field_name("type_arguments") else {
+            return;
+        };
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            if let Some(name) = arg
+                .named_child(0)
+                .filter(|node| node.kind() == "type_identifier")
+            {
+                scopes.type_parameters.insert(state.node_text(name));
+            }
+        }
+    }
+
+    /// Build a receiver call target `Type[::field]*::Method` when the operand
+    /// root has a known static type. `[T]` denotes a type parameter whose
+    /// constraint method set is not resolved.
     fn typed_selector_ref(
         state: &ExtractionState,
         selector: TsNode<'_>,
@@ -1591,7 +1645,7 @@ impl GoExtractor {
         let method = state.node_text(field);
         let mut current = selector.child_by_field_name("operand")?;
         let mut fields = Vec::new();
-        loop {
+        let root_type = loop {
             match current.kind() {
                 "parenthesized_expression" => {
                     current = current.named_child(0)?;
@@ -1616,32 +1670,26 @@ impl GoExtractor {
                 }
                 "identifier" => {
                     let root_name = state.node_text(current);
-                    let root_type = scopes.lookup(&root_name)?;
-                    fields.reverse();
-                    let mut ref_name = root_type.to_string();
-                    for f in fields {
-                        ref_name.push_str("::");
-                        ref_name.push_str(&f);
-                    }
-                    ref_name.push_str("::");
-                    ref_name.push_str(&method);
-                    return Some(ref_name);
+                    break scopes.lookup(&root_name)?.to_string();
                 }
                 "composite_literal" | "type_assertion_expression" => {
-                    let root_type = Self::infer_expr_type(state, current)?;
-                    fields.reverse();
-                    let mut ref_name = root_type;
-                    for f in fields {
-                        ref_name.push_str("::");
-                        ref_name.push_str(&f);
-                    }
-                    ref_name.push_str("::");
-                    ref_name.push_str(&method);
-                    return Some(ref_name);
+                    break Self::infer_expr_type(state, current)?;
                 }
                 _ => return None,
             }
+        };
+        let mut ref_name = if scopes.type_parameters.contains(&root_type) {
+            format!("[{root_type}]")
+        } else {
+            root_type
+        };
+        for field in fields.into_iter().rev() {
+            ref_name.push_str("::");
+            ref_name.push_str(&field);
         }
+        ref_name.push_str("::");
+        ref_name.push_str(&method);
+        Some(ref_name)
     }
 
     /// Extract type parameters (generics) from a function or method declaration.
@@ -1918,6 +1966,7 @@ impl GoExtractor {
             let column = child.start_position().column as u32;
             if callee.kind() == "selector_expression" {
                 if let Some(typed_ref) = Self::typed_selector_ref(state, callee, scopes) {
+                    let is_type_parameter = typed_ref.starts_with('[');
                     state.unresolved_refs.push(UnresolvedRef {
                         from_node_id: fn_node_id.to_string(),
                         reference_name: typed_ref,
@@ -1926,6 +1975,12 @@ impl GoExtractor {
                         column,
                         file_path: state.file_path.clone(),
                     });
+                    if is_type_parameter {
+                        // Keep the unresolved call without loose sibling refs that
+                        // could bind it to a package method of the same name.
+                        Self::extract_call_sites_with_scopes(state, child, fn_node_id, scopes);
+                        return;
+                    }
                 }
             }
             let callee_name = state.node_text(callee);

@@ -474,6 +474,91 @@ func FromAssertion(x any) int {
 }
 
 #[tokio::test]
+async fn type_parameter_receivers_do_not_bind_to_a_same_named_package_type() {
+    let project = Project::new(&[
+        (
+            "type_parameters.go",
+            r#"package example
+
+type I interface { M() }
+type T struct{}
+func (t T) M() {}
+type Box[T I] struct{}
+
+func Generic[T, U I](first T, second U) {
+    first.M()
+    second.M()
+}
+
+func (box Box[T]) GenericMethod(x T) { x.M() }
+
+func Concrete(x T) { x.M() }
+func Interface(x I) { x.M() }
+"#,
+        ),
+        (
+            "decoy.go",
+            "package example\ntype U struct{}\nfunc (u U) M() {}\n",
+        ),
+    ])
+    .await;
+
+    assert_eq!(project.calls_from("Generic").await, []);
+    assert_eq!(project.calls_from("GenericMethod").await, []);
+    let unresolved = project
+        .graph
+        .db()
+        .get_unresolved_refs()
+        .await
+        .expect("load refs");
+    for (caller, targets) in [
+        ("Generic", vec!["[T]::M", "[U]::M"]),
+        ("GenericMethod", vec!["[T]::M"]),
+    ] {
+        let nodes = project.nodes().await;
+        let caller = nodes
+            .iter()
+            .find(|node| node.name == caller)
+            .expect("caller node");
+        let found: BTreeSet<_> = unresolved
+            .iter()
+            .filter(|reference| {
+                reference.from_node_id == caller.id && reference.reference_kind == EdgeKind::Calls
+            })
+            .map(|reference| reference.reference_name.as_str())
+            .collect();
+        assert_eq!(found, targets.into_iter().collect());
+    }
+    for (caller, target) in [
+        ("Concrete", "type_parameters.go::M"),
+        ("Interface", "type_parameters.go::I::M"),
+    ] {
+        assert_eq!(
+            project.calls_from(caller).await,
+            [(target.to_string(), Some(ResolvedBy::GoTypedReceiver))],
+        );
+    }
+}
+
+#[tokio::test]
+async fn generic_receiver_does_not_fall_back_to_the_only_local_method() {
+    let project = Project::new(&[(
+        "type_parameters.go",
+        r#"package example
+
+import "io"
+
+type T struct{}
+func (t T) Close() error { return nil }
+func Generic[T io.Closer](x T) error { return x.Close() }
+"#,
+    )])
+    .await;
+
+    assert_eq!(project.calls_from("Generic").await, []);
+}
+
+#[tokio::test]
 async fn handles_shadowing_anonymous_interfaces_generics_and_same_line_methods() {
     let project = Project::new(&[(
         "edge.go",
