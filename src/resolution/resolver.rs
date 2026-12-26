@@ -1117,6 +1117,17 @@ impl<'a> ReferenceResolver<'a> {
             }
         }
 
+        if uref.reference_kind == EdgeKind::Uses {
+            if let Some(path) = uref.reference_name.strip_prefix(super::SMARTY_FILE) {
+                return self.file_nodes.get(path).map(|target| ResolvedRef {
+                    original: uref.clone(),
+                    target_node_id: target.id.clone(),
+                    confidence: 0.95,
+                    resolved_by: ResolvedBy::RelativeImport.as_str().to_string(),
+                });
+            }
+        }
+
         // A relative JS/TS import specifier names a file. Bind it to that
         // file's `File` node, applying TypeScript's `.js` -> `.ts` mapping, or
         // to nothing: its trailing dotted segment (`js` in `./hash.js`) is not
@@ -1477,12 +1488,16 @@ impl<'a> ReferenceResolver<'a> {
         self.known_names.contains(name)
     }
 
-    /// Whether `uref` is a relative JS/TS import whose specifier names an
+    /// Whether `uref` is a Smarty or relative JS/TS import whose specifier names an
     /// indexed file. Such a ref is never a known *name* (#647).
     fn is_relative_import(&self, uref: &UnresolvedRef) -> bool {
-        uref.reference_kind == EdgeKind::Uses
-            && first_indexed_candidate(&self.file_nodes, &uref.file_path, &uref.reference_name)
-                .is_some()
+        if uref.reference_kind != EdgeKind::Uses {
+            return false;
+        }
+        if let Some(path) = uref.reference_name.strip_prefix(super::SMARTY_FILE) {
+            return self.file_nodes.contains_key(path);
+        }
+        first_indexed_candidate(&self.file_nodes, &uref.file_path, &uref.reference_name).is_some()
     }
 
     /// Every key the name pre-filter admits, for the equivalence test that

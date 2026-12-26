@@ -50,6 +50,8 @@ mod rails_routes;
 mod ruby_extractor;
 #[cfg(feature = "lang-ruby")]
 mod ruby_template_extractor;
+#[cfg(feature = "lang-php")]
+mod smarty_extractor;
 #[cfg(feature = "lang-vbnet")]
 mod vbnet_extractor;
 
@@ -324,7 +326,10 @@ impl LanguageRegistry {
         #[cfg(feature = "lang-pascal")]
         extractors.push(Box::new(PascalExtractor));
         #[cfg(feature = "lang-php")]
-        extractors.push(Box::new(PhpExtractor));
+        {
+            extractors.push(Box::new(PhpExtractor));
+            extractors.push(Box::new(smarty_extractor::SmartyExtractor));
+        }
         #[cfg(feature = "lang-ruby")]
         extractors.push(Box::new(RubyExtractor));
         #[cfg(feature = "lang-bash")]

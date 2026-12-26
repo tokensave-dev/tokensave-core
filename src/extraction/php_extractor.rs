@@ -31,8 +31,23 @@ impl PhpExtractor {
             }
         };
 
-        // Create the File root node.
-        let file_node = Node {
+        let file_node = Self::file_node(&state, source);
+        let file_node_id = file_node.id.clone();
+        state.nodes.push(file_node);
+        state.node_stack.push((file_path.to_string(), file_node_id));
+
+        // Walk the AST.
+        let root = tree.root_node();
+        Self::visit_children(&mut state, root);
+
+        state.node_stack.pop();
+
+        state.build_result(start)
+    }
+
+    pub(super) fn file_node(state: &ExtractionState, source: &str) -> Node {
+        let file_path = state.file_path.as_str();
+        Node {
             id: generate_node_id(file_path, &NodeKind::File, file_path, 0),
             kind: NodeKind::File,
             name: file_path.to_string(),
@@ -61,18 +76,7 @@ impl PhpExtractor {
             total_operands: 0,
             updated_at: state.timestamp,
             parent_id: None,
-        };
-        let file_node_id = file_node.id.clone();
-        state.nodes.push(file_node);
-        state.node_stack.push((file_path.to_string(), file_node_id));
-
-        // Walk the AST.
-        let root = tree.root_node();
-        Self::visit_children(&mut state, root);
-
-        state.node_stack.pop();
-
-        state.build_result(start)
+        }
     }
 
     /// Parse source code into a tree-sitter AST.

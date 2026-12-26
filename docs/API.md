@@ -176,6 +176,24 @@ own root, so hosts can initialize it or tell the user to.
   - Comparisons go through `worktree::same_path`, which resolves symlinks and,
     on Windows, ignores case and the `\\?\` prefix.
 
+## Opting into Smarty templates
+
+With `lang-php` (medium or full), add `"language_aliases": {".tpl": "smarty"}`
+to the existing project config and reindex. In mixed projects, use a
+`project.json` entry such as `{"path":"templates/**/*.tpl","language":"Smarty"}`
+instead. No extension defaults to Smarty because Helm and Terraform also use
+`.tpl`.
+
+For example, `{include file='header.tpl'}` in `templates/page.tpl` points to
+the indexed file `templates/header.tpl`. Both `include` and `extends` use
+literal paths relative to the importing template. The file is the caller for
+`{$cart->getTotal()}`, `{Cart::currency()}`, `{badge id=$id}` and `{$price|money}`.
+The last two look up `smarty_function_badge` and `smarty_modifier_money`.
+The resolver applies its normal name matching, without inferring the type of
+`$cart`. The scanner skips comments, literal sections and quoted expressions.
+It does not evaluate dynamic paths, consult runtime template directories,
+parse custom delimiters or model block overrides.
+
 ## Indexing exclusions
 
 `TokenSaveConfig::exclude` and `TokenSave::add_skip_folders` set explicit
