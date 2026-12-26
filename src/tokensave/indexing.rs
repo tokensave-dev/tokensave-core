@@ -27,6 +27,9 @@ const C_EXTRACTION_REVISION: &str = "1";
 const PYTHON_IMPORT_METADATA: &str = "python_import_revision";
 // Re-extract Python files for the imports that references go through (#131).
 const PYTHON_IMPORT_REVISION: &str = "1";
+const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
+// Re-extract JavaScript files for their base classes (#135).
+const JS_EXTRACTION_REVISION: &str = "1";
 const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
 // Re-extract Rust files for items declared inside macro calls (#130).
 const RUST_EXTRACTION_REVISION: &str = "1";
@@ -1160,6 +1163,9 @@ impl TokenSave {
             .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
             .await?;
         self.db
+            .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
+            .await?;
+        self.db
             .set_metadata(RUST_EXTRACTION_METADATA, RUST_EXTRACTION_REVISION)
             .await?;
 
@@ -1917,6 +1923,7 @@ impl TokenSave {
             let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
             touched.follow_python_imports(&all_nodes);
             let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+            touched.follow_js_reexports(&resolver);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
@@ -2201,6 +2208,21 @@ impl TokenSave {
                     .extractor_for_file(path)
                     .is_some_and(|extractor| extractor.language_name() == "Python")
         };
+        // The same applies to JavaScript files.
+        let backfill_js = !branch_transition
+            && self
+                .db
+                .get_metadata(JS_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(JS_EXTRACTION_REVISION);
+        let legacy_js = |path: &str| {
+            backfill_js
+                && crate::extraction::typescript_extractor::may_hold_javascript(path)
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+        };
         let backfill_rust = !branch_transition
             && self
                 .db
@@ -2258,6 +2280,7 @@ impl TokenSave {
                         || legacy_java(path)
                         || legacy_c(path)
                         || legacy_python(path)
+                        || legacy_js(path)
                         || legacy_rust(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
@@ -2336,6 +2359,7 @@ impl TokenSave {
                         && !legacy_java(path)
                         && !legacy_c(path)
                         && !legacy_python(path)
+                        && !legacy_js(path)
                         && !legacy_rust(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
@@ -2649,6 +2673,7 @@ impl TokenSave {
                 let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
                 let resolver =
                     ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+                touched.follow_js_reexports(&resolver);
                 caches_span.add_rows(all_nodes.len() as u64, 0);
                 caches_span.finish();
                 crate::memstats::record("sync:resolve:build_caches");
@@ -2733,6 +2758,11 @@ impl TokenSave {
         if backfill_python {
             self.db
                 .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
+                .await?;
+        }
+        if backfill_js {
+            self.db
+                .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
                 .await?;
         }
         if backfill_rust {
