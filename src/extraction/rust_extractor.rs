@@ -1857,6 +1857,13 @@ impl RustExtractor {
             return;
         }
         if n.kind() == "type_identifier" || n.kind() == "primitive_type" {
+            // In `Iterator<Item = Value>`, the `Item` label belongs to `Iterator`.
+            if cursor.field_name() == Some("name")
+                && n.parent()
+                    .is_some_and(|parent| parent.kind() == "type_binding")
+            {
+                return;
+            }
             state.unresolved_refs.push(UnresolvedRef {
                 from_node_id: from_id.to_string(),
                 reference_name: state.node_text(n),

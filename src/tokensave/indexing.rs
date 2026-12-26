@@ -31,8 +31,8 @@ const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
 // Re-extract JavaScript files for their base classes (#135).
 const JS_EXTRACTION_REVISION: &str = "1";
 const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
-// Re-extract Rust files for items declared inside macro calls (#130).
-const RUST_EXTRACTION_REVISION: &str = "1";
+// Re-extract Rust and Rattle files to drop false associated type edges (#147).
+const RUST_EXTRACTION_REVISION: &str = "2";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -2235,7 +2235,7 @@ impl TokenSave {
                 && self
                     .registry
                     .extractor_for_file(path)
-                    .is_some_and(|extractor| extractor.language_name() == "Rust")
+                    .is_some_and(|extractor| matches!(extractor.language_name(), "Rust" | "Rattle"))
         };
 
         let detection_fingerprint = format!(
