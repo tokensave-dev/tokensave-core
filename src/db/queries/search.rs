@@ -44,6 +44,15 @@ pub(crate) fn to_fts_phrase_query(query: &str) -> Option<String> {
     (words.len() >= 2).then(|| format!("\"{}\"", words.join(" ")))
 }
 
+fn ranked_search_params(query: &str, limit: usize, paths_json: Option<&str>) -> Vec<libsql::Value> {
+    let mut params = vec![
+        libsql::Value::Text(query.to_string()),
+        libsql::Value::Integer(limit as i64),
+    ];
+    params.extend(paths_json.map(|paths| libsql::Value::Text(paths.to_string())));
+    params
+}
+
 impl Database {
     /// Replaces executable-body FTS documents in one prepared-statement
     /// transaction. Callers delete stale documents by file before supplying
@@ -219,9 +228,18 @@ impl Database {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
+        self.search_nodes_phrase_scoped(query, limit, None).await
+    }
+
+    pub(crate) async fn search_nodes_phrase_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        paths_json: Option<&str>,
+    ) -> Result<Vec<SearchResult>> {
         match to_fts_phrase_query(query) {
             Some(phrase) => Ok(self
-                .search_nodes_fts(&phrase, limit)
+                .search_nodes_fts(&phrase, limit, paths_json)
                 .await
                 .unwrap_or_default()),
             None => Ok(Vec::new()),
@@ -229,6 +247,15 @@ impl Database {
     }
 
     pub async fn search_nodes(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_nodes_scoped(query, limit, None).await
+    }
+
+    pub(crate) async fn search_nodes_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        paths_json: Option<&str>,
+    ) -> Result<Vec<SearchResult>> {
         debug_assert!(!query.is_empty(), "search_nodes called with empty query");
         debug_assert!(limit > 0, "search_nodes limit must be positive");
         let Some(fts_query) = to_fts_match_query(query) else {
@@ -241,7 +268,7 @@ impl Database {
         // error here falls through to the ordinary path below.
         let phrase_hits: Vec<SearchResult> = match to_fts_phrase_query(query) {
             Some(phrase) => self
-                .search_nodes_fts(&phrase, limit)
+                .search_nodes_fts(&phrase, limit, paths_json)
                 .await
                 .unwrap_or_default(),
             None => Vec::new(),
@@ -258,14 +285,14 @@ impl Database {
         };
 
         // Try FTS search, with one self-healing retry on corruption.
-        let fts_result = self.search_nodes_fts(&fts_query, limit).await;
+        let fts_result = self.search_nodes_fts(&fts_query, limit, paths_json).await;
         match fts_result {
             Ok(results) if !results.is_empty() => return Ok(merge(results)),
             Ok(_) => {} // empty — fall through to LIKE
             Err(ref e) if Self::is_corruption_error(e) => {
                 eprintln!("[tokensave] FTS index corruption detected — rebuilding…");
                 if self.rebuild_fts().await.is_ok() {
-                    match self.search_nodes_fts(&fts_query, limit).await {
+                    match self.search_nodes_fts(&fts_query, limit, paths_json).await {
                         Ok(results) if !results.is_empty() => return Ok(merge(results)),
                         Ok(_) => {} // fall through to LIKE
                         Err(e) => return Err(e),
@@ -278,14 +305,21 @@ impl Database {
 
         // Fallback: LIKE query
         let like_pattern = format!("%{}%", escape_like(query));
+        let scope = if paths_json.is_some() {
+            "AND file_path IN (SELECT value FROM json_each(?3))
+             ORDER BY file_path, start_line, id"
+        } else {
+            ""
+        };
         let mut rows = self.profiled_query(DbOp::SearchNodes,
-                "SELECT id, kind, name, qualified_name, file_path,
+                &format!("SELECT id, kind, name, qualified_name, file_path,
                     start_line, end_line, start_column, end_column,
                     docstring, signature, visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes
-                 WHERE name LIKE ?1 ESCAPE '\\' OR qualified_name LIKE ?1 ESCAPE '\\' OR docstring LIKE ?1 ESCAPE '\\' OR signature LIKE ?1 ESCAPE '\\'
-                 LIMIT ?2",
-                params![like_pattern.as_str(), limit as i64],
+                 WHERE (name LIKE ?1 ESCAPE '\\' OR qualified_name LIKE ?1 ESCAPE '\\' OR docstring LIKE ?1 ESCAPE '\\' OR signature LIKE ?1 ESCAPE '\\')
+                 {scope}
+                 LIMIT ?2"),
+                ranked_search_params(&like_pattern, limit, paths_json),
             )
             .await
             .map_err(|e| TokenSaveError::Database {
@@ -392,22 +426,32 @@ impl Database {
     }
 
     /// Executes the FTS5 query and returns ranked results.
-    pub(crate) async fn search_nodes_fts(
+    async fn search_nodes_fts(
         &self,
         fts_query: &str,
         limit: usize,
+        paths_json: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
+        let (scope, tie_breakers) = if paths_json.is_some() {
+            (
+                "AND n.file_path IN (SELECT value FROM json_each(?3))",
+                ", n.file_path, n.start_line, n.id",
+            )
+        } else {
+            ("", "")
+        };
         let mut rows = self.profiled_query(DbOp::SearchNodesFts,
-                "SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path,
+                &format!("SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path,
                     n.start_line, n.end_line, n.start_column, n.end_column,
                     n.docstring, n.signature, n.visibility, n.is_async, n.branches, n.loops, n.returns, n.max_nesting, n.unsafe_blocks, n.unchecked_calls, n.assertions, n.updated_at, n.attrs_start_line, n.parent_id, n.cognitive_complexity, n.distinct_operators, n.distinct_operands, n.total_operators, n.total_operands,
                     bm25(nodes_fts, 10.0, 5.0, 1.0, 2.0, 3.0) AS rank
                  FROM nodes_fts
                  JOIN nodes n ON nodes_fts.rowid = n.rowid
                  WHERE nodes_fts MATCH ?1
-                 ORDER BY bm25(nodes_fts, 10.0, 5.0, 1.0, 2.0, 3.0)
-                 LIMIT ?2",
-                params![fts_query, limit as i64],
+                 {scope}
+                 ORDER BY bm25(nodes_fts, 10.0, 5.0, 1.0, 2.0, 3.0){tie_breakers}
+                 LIMIT ?2"),
+                ranked_search_params(fts_query, limit, paths_json),
             )
             .await
             .map_err(|e| TokenSaveError::Database {
@@ -481,10 +525,26 @@ impl Database {
         names: &[String],
         limit: usize,
     ) -> Result<Vec<Node>> {
+        self.search_nodes_by_exact_name_scoped(names, limit, None)
+            .await
+    }
+
+    pub(crate) async fn search_nodes_by_exact_name_scoped(
+        &self,
+        names: &[String],
+        limit: usize,
+        paths_json: Option<&str>,
+    ) -> Result<Vec<Node>> {
         if names.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let placeholders = build_qmark_placeholders(names.len());
+        let scope = if paths_json.is_some() {
+            "AND file_path IN (SELECT value FROM json_each(?))
+             ORDER BY file_path, start_line, id"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT id, kind, name, qualified_name, file_path,
                     start_line, end_line, start_column, end_column,
@@ -493,12 +553,14 @@ impl Database {
                     unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
              FROM nodes
              WHERE LOWER(name) IN ({placeholders})
+             {scope}
              LIMIT ?",
         );
         let mut param_values: Vec<libsql::Value> = names
             .iter()
             .map(|n| libsql::Value::Text(n.to_lowercase()))
             .collect();
+        param_values.extend(paths_json.map(|paths| libsql::Value::Text(paths.to_string())));
         param_values.push(libsql::Value::Integer(limit as i64));
 
         let mut rows = self
