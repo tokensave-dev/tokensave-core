@@ -152,6 +152,37 @@ if let EnsureOutcome::Seeded { from } = &outcome {
   initialized again. Other checkouts' indexes are never touched.
   `state_dir::prune` keeps relocated state that a live process still uses
   (`StateEntry::is_in_use`), even when its worktree was removed.
+
+## Submodule discovery
+
+Hosts can opt into separate indexes for populated submodules during explicit
+initialization. `UserConfig::init_submodules` defaults to false. Discovery reads
+the Git index at each checkout, follows only unconflicted gitlinks and never
+fetches, checks out files or creates an index. A missing checkout is reported
+once, since its nested gitlinks cannot be inspected. A child with a missing
+or unreadable Git index is unavailable. Its siblings are still inspected.
+If Git assigns the requested root a different worktree, discovery returns
+an empty list.
+
+```rust
+use tokensave_core::tokensave::TokenSave;
+use tokensave_core::worktree::{self, SubmoduleState};
+
+if preferences.init_submodules {
+    for child in worktree::discover_submodules(checkout_root)? {
+        match child.state {
+            SubmoduleState::CheckedOut => {
+                TokenSave::ensure_initialized(&child.path).await?;
+            }
+            reason => eprintln!("Skipping {} ({reason:?})", child.path.display()),
+        }
+    }
+}
+```
+
+The host remains responsible for project policy and error reporting. The
+parent's scan scope and automatic project discovery do not change.
+
 ## Worktree isolation
 
 Each checkout is answered from its own index (#35, ADR 0001). Hosts resolve
