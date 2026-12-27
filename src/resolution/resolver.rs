@@ -3219,6 +3219,16 @@ impl<'a> ReferenceResolver<'a> {
     /// (an upper-case qualifier that names nothing in the graph), and a
     /// standard-library path (`std::io::Error`, Rust only).
     fn is_unresolvable_path(&self, uref: &UnresolvedRef, qualifier: &str) -> bool {
+        if uref.reference_kind == EdgeKind::Calls
+            && matches!(
+                lang_from_path(&uref.file_path),
+                "python" | "typescript" | "javascript"
+            )
+        {
+            // These qualified calls carry receiver-type evidence. An absent
+            // receiver type cannot be replaced with a different class.
+            return true;
+        }
         if lang_from_path(&uref.file_path) == "rust"
             && qualifier
                 .split("::")
