@@ -16,7 +16,7 @@ const MANIFEST: &str = "Cargo.toml";
 
 /// Changes when the rules below or the resolver's use of them change, so that
 /// existing indexes resolve their references again.
-const REVISION: &str = "1";
+const REVISION: &str = "1.1";
 
 const NORMAL_DEPENDENCIES: &str = "dependencies";
 
@@ -315,7 +315,10 @@ fn fingerprint(packages: &[Package]) -> String {
         })
         .collect();
     lines.sort_unstable();
-    format!("{REVISION}:{}", content_hash(&lines.join("\n")))
+    format!(
+        "{REVISION}.local-methods:{}",
+        content_hash(&lines.join("\n"))
+    )
 }
 
 /// Cargo treats `-` and `_` in package names as the same character.

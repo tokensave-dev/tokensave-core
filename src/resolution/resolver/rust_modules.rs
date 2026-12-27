@@ -82,6 +82,33 @@ impl<'a> ReferenceResolver<'a> {
                 && self.rust_crates.can_reach(&uref.file_path, &node.file_path))
     }
 
+    /// Finds a unique method declared in the caller's own module. A bare
+    /// `Type::method` suffix can also match unrelated modules or integration
+    /// test targets that happen to name their types and methods identically.
+    pub(super) fn rust_local_qualified_method(&self, uref: &UnresolvedRef) -> Option<&'a Node> {
+        if uref.reference_kind != EdgeKind::Calls || lang_from_path(&uref.file_path) != "rust" {
+            return None;
+        }
+        let (owner, _) = uref.reference_name.split_once("::")?;
+        if path_type(&uref.reference_name) != Some(owner) {
+            return None;
+        }
+        let scope = self
+            .caller_module(uref)
+            .map_or(uref.file_path.as_str(), |module| {
+                module.qualified_name.as_str()
+            });
+        let local = format!("{scope}::{}", uref.reference_name);
+        let mut candidates = self
+            .qualified_name_cache
+            .get(local.as_str())?
+            .iter()
+            .copied()
+            .filter(|node| node.kind == NodeKind::Method && self.is_candidate(uref, node));
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
+    }
+
     /// Keeps the members of the type that a Rust call names.
     ///
     /// `Vec::with_capacity()` never calls `Recorder::with_capacity`. A type

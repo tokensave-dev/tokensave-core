@@ -1751,6 +1751,16 @@ impl<'a> ReferenceResolver<'a> {
         // Suffix match via pre-built suffix index — O(1) lookup instead of
         // scanning the entire qualified_name_cache.
         if let Some(full_names) = self.suffix_cache.get(lookup_name) {
+            if full_names.len() > 1 {
+                if let Some(node) = self.rust_local_qualified_method(uref) {
+                    return Some(ResolvedRef {
+                        original: uref.clone(),
+                        target_node_id: node.id.clone(),
+                        confidence: 0.95,
+                        resolved_by: "qualified-match".to_string(),
+                    });
+                }
+            }
             for full_name in full_names {
                 if let Some(candidates) = self.qualified_name_cache.get(full_name) {
                     let matched: Vec<&Node> = candidates

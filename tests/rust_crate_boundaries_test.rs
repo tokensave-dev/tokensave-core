@@ -409,3 +409,32 @@ async fn a_library_outside_of_src_can_use_every_folder() {
         edges(&["lib.rs::text -> examples/mod.rs::Recorder::replace_all"])
     );
 }
+
+#[tokio::test]
+async fn qualified_method_prefers_its_module_over_duplicate_suffixes() {
+    let fixture = "struct Fixture; impl Fixture { fn new() -> Self { Fixture } }\n";
+    let inline = format!("mod inner {{\n{fixture}fn run() {{ Fixture::new(); }}\n}}\n");
+    let (_dir, graph) = indexed(&[
+        ("Cargo.toml", &manifest("app", "")),
+        ("src/lib.rs", "// integration targets\n"),
+        ("tests/a.rs", fixture),
+        (
+            "tests/b.rs",
+            &format!("{fixture}fn run() {{ Fixture::new(); }}\n"),
+        ),
+        (
+            "tests/c.rs",
+            &format!("{fixture}{inline}fn run() {{ Fixture::new(); }}\n"),
+        ),
+    ])
+    .await;
+
+    assert_eq!(
+        calls(&graph).await,
+        edges(&[
+            "tests/b.rs::run -> tests/b.rs::Fixture::new",
+            "tests/c.rs::inner::run -> tests/c.rs::inner::Fixture::new",
+            "tests/c.rs::run -> tests/c.rs::Fixture::new",
+        ])
+    );
+}
