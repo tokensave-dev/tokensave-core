@@ -35,15 +35,16 @@ jobs:
       fmt: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.fmt == 'true') }}
       check: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.check == 'true') }}
       clippy: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.clippy == 'true') }}
+      release-only: ${{ steps.noncode.outputs.release_only == 'true' }}
       test: ${{ steps.noncode.outputs.skip_checks != 'true' && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.test == 'true') }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       # A change that touches no code (documentation, or a release PR that
-      # bumps only the crate version) skips every gated job: the code it
-      # ships was already tested when it merged. See the script for the
-      # exact rules. Any other change goes through the filters below.
+      # bumps only the crate version) skips the full Rust matrix. Release
+      # PRs still run the semantic graph suite. Other changes go through
+      # the filters below.
       - id: noncode
         if: github.event_name != 'workflow_dispatch'
         env:
@@ -219,6 +220,28 @@ jobs:
       - name: Check medium
         run: cargo check --workspace --all-targets --locked --no-default-features --features medium
 
+  semantic-graph-release:
+    name: Semantic graph release regressions
+    needs: changes
+    if: needs.changes.outputs.release-only == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-features
+      - name: Check graph correctness
+        run: >-
+          cargo test --locked --no-default-features --features lite
+          --test ambiguous_call_integrity_test
+          --test java_call_resolution_test
+          --test python_import_alias_test
+          --test rust_crate_boundaries_test
+          --test sync_stale_edges_test
+
   audit:
     name: RustSec audit
     runs-on: ubuntu-latest
@@ -237,7 +260,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [changes, test, test-macos, clippy, msrv, fmt, features, audit]
+    needs: [changes, test, test-macos, clippy, msrv, fmt, features, semantic-graph-release, audit]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if a gated job failed
@@ -246,5 +269,7 @@ jobs:
         # which would otherwise turn this aggregate red for non-code reasons.
         # Run-level cancellation cancels this job too, so it never reports
         # success for a cancelled run.
-        if: contains(needs.*.result, 'failure') || needs.audit.result != 'success'
+        if: >-
+          contains(needs.*.result, 'failure') || needs.audit.result != 'success' ||
+          (needs.changes.outputs.release-only == 'true' && needs.semantic-graph-release.result != 'success')
         run: exit 1

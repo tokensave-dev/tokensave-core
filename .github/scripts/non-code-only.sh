@@ -54,6 +54,8 @@ if (( ${#manifests[@]} > 0 )); then
   expected_lock=$(git show "$base:Cargo.lock" | sed "/^name = \"$name\"\$/{n;s/^version = \"$old\"\$/version = \"$new\"/}")
   [[ "$expected_toml" == "$(git show "$head:Cargo.toml")" ]] || no
   [[ "$expected_lock" == "$(git show "$head:Cargo.lock")" ]] || no
+
+  echo "release_only=true"
 fi
 
 echo "skip_checks=true"
