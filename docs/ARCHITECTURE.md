@@ -89,6 +89,13 @@ sharing}` and the binary modules.
   `graph_root` queries in the MCP layer open them on demand.
 - **Writers** are serialized by the sync lock (`try_acquire_sync_lock`) and the
   branch operation lock, both cross-process. Readers do not take them.
+- **Extraction changes and existing indexes.** A sync skips files whose content
+  is unchanged, so their rows stay as an older extractor or grammar wrote them.
+  Where that matters, the language has a revision in `tokensave::indexing`
+  (such as `JS_EXTRACTION_REVISION`); raising it makes the next sync re-extract
+  that language's files. Swift has none: an existing index gets the results of
+  a new Swift grammar or extractor file by file as the files change, or all at
+  once from a forced reindex (`tokensave sync --force`).
 - **Extraction isolation.** When the running executable is named `tokensave`,
   extraction runs in `tokensave extract-worker` subprocesses so a crashing
   grammar cannot take the host down. Any other host gets in-process extraction

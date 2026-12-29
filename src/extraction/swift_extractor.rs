@@ -610,18 +610,17 @@ impl SwiftExtractor {
         state.node_stack.pop();
     }
 
-    /// Visit enum body children, extracting enum entries as `EnumVariant` nodes.
+    /// Visit enum body children, extracting enum entries as `EnumVariant` nodes
+    /// and all other members, such as nested types, as in any other type body.
     fn visit_enum_body(state: &mut ExtractionState, scope: &mut SwiftScope, body: TsNode<'_>) {
         let mut cursor = body.walk();
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                match child.kind() {
-                    "enum_entry" => Self::visit_enum_entry(state, child),
-                    "function_declaration" => Self::visit_function(state, scope, child),
-                    "init_declaration" => Self::visit_init(state, scope, child),
-                    "property_declaration" => Self::visit_property(state, scope, child),
-                    _ => {}
+                if child.kind() == "enum_entry" {
+                    Self::visit_enum_entry(state, child);
+                } else {
+                    Self::visit_node(state, scope, child);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
