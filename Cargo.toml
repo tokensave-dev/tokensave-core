@@ -27,30 +27,30 @@ lite = []
 medium = ["lang-dart", "lang-pascal", "lang-php", "lang-ruby", "lang-bash", "lang-protobuf", "lang-powershell", "lang-nix", "lang-vbnet"]
 full = ["medium", "lang-actionscript", "lang-lua", "lang-zig", "lang-objc", "lang-perl", "lang-batch", "lang-fortran", "lang-cobol", "lang-msbasic2", "lang-gwbasic", "lang-qbasic", "lang-dockerfile", "lang-glsl", "lang-wgsl", "lang-hlsl", "lang-metal", "lang-cuda", "lang-markdown", "lang-r", "lang-sql", "lang-julia", "lang-haskell", "lang-ocaml", "lang-clojure", "lang-erlang", "lang-elixir", "lang-fsharp", "lang-fstar", "lang-quint", "lang-toml", "lang-terraform", "lang-lean", "lang-gdscript", "lang-xaml", "lang-mcfunction", "lang-systemverilog", "lang-canvas", "lang-html", "lang-css", "lang-vhdl", "lang-abap", "lang-rattle"]
 
-# Language features (grammars come from tokensave-large-treesitters unless noted).
+# Language features that need a grammar outside lite enable the optional bundle.
 # ActionScript and Rattle are vendored; Terraform uses the direct tree-sitter-hcl dependency.
 lang-actionscript = []
-lang-dart = []
-lang-pascal = []
-lang-php = []
-lang-ruby = [] # Ruby source, ERB and Slim templates share the Ruby grammar.
-lang-bash = []
-lang-protobuf = []
-lang-powershell = []
-lang-nix = []
-lang-vbnet = []
-lang-lua = []
-lang-zig = []
-lang-objc = []
-lang-perl = []
-lang-batch = []
-lang-fortran = []
-lang-cobol = []
-lang-msbasic2 = []
-lang-gwbasic = []
-lang-qbasic = []
-lang-dockerfile = []
-lang-glsl = []
+lang-dart = ["tokensave-large-treesitters"]
+lang-pascal = ["tokensave-large-treesitters"]
+lang-php = ["tokensave-large-treesitters"]
+lang-ruby = ["tokensave-large-treesitters"] # Ruby source, ERB and Slim templates share the Ruby grammar.
+lang-bash = ["tokensave-large-treesitters"]
+lang-protobuf = ["tokensave-large-treesitters"]
+lang-powershell = ["tokensave-large-treesitters"]
+lang-nix = ["tokensave-large-treesitters"]
+lang-vbnet = ["tokensave-large-treesitters"]
+lang-lua = ["tokensave-large-treesitters"]
+lang-zig = ["tokensave-large-treesitters"]
+lang-objc = ["tokensave-large-treesitters"]
+lang-perl = ["tokensave-large-treesitters"]
+lang-batch = ["tokensave-large-treesitters"]
+lang-fortran = ["tokensave-large-treesitters"]
+lang-cobol = ["tokensave-large-treesitters"]
+lang-msbasic2 = ["tokensave-large-treesitters"]
+lang-gwbasic = ["tokensave-large-treesitters"]
+lang-qbasic = ["tokensave-large-treesitters"]
+lang-dockerfile = ["tokensave-large-treesitters"]
+lang-glsl = ["tokensave-large-treesitters"]
 lang-wgsl = []
 lang-hlsl = ["dep:tree-sitter-hlsl"]
 lang-systemverilog = ["dep:tree-sitter-systemverilog"]
@@ -58,26 +58,26 @@ lang-vhdl = ["dep:tree-sitter-vhdl"]
 lang-abap = ["dep:regex", "dep:tree-sitter-abap-sqry"]
 lang-metal = []
 lang-cuda = []
-lang-markdown = []
+lang-markdown = ["tokensave-large-treesitters"]
 # Obsidian Canvas: plain JSON, no tree-sitter grammar (#459).
 lang-canvas = []
-lang-r = []
+lang-r = ["tokensave-large-treesitters"]
 lang-rattle = []
-lang-sql = []
-lang-julia = []
-lang-haskell = []
-lang-ocaml = []
-lang-clojure = []
-lang-erlang = []
-lang-elixir = []
-lang-fsharp = []
+lang-sql = ["tokensave-large-treesitters"]
+lang-julia = ["tokensave-large-treesitters"]
+lang-haskell = ["tokensave-large-treesitters"]
+lang-ocaml = ["tokensave-large-treesitters"]
+lang-clojure = ["tokensave-large-treesitters"]
+lang-erlang = ["tokensave-large-treesitters"]
+lang-elixir = ["tokensave-large-treesitters"]
+lang-fsharp = ["tokensave-large-treesitters"]
 lang-fstar = []
-lang-quint = []
-lang-toml = []
+lang-quint = ["tokensave-large-treesitters"]
+lang-toml = ["tokensave-large-treesitters"]
 lang-terraform = ["dep:tree-sitter-hcl"]
 lang-html = [] # The grammar is also used by Vue in lite builds.
 lang-css = ["dep:tree-sitter-css"]
-lang-lean = []
+lang-lean = ["tokensave-large-treesitters"]
 lang-gdscript = []
 lang-xaml = []
 lang-mcfunction = []
@@ -90,7 +90,13 @@ name = "tokensave_core"
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 tree-sitter = "0.26"
 tree-sitter-language = "0.1"
-tokensave-large-treesitters = "0.5.0"
+tokensave-lite-treesitters = "0.2.1"
+tokensave-large-treesitters = { version = "0.5.0", optional = true }
+arborium-kotlin = "2.16"
+tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-scala = "0.25"
+tree-sitter-swift = "0.7"
 clap = { version = "4.6", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
 # 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.

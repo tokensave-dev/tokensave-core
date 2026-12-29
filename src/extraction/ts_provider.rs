@@ -1,7 +1,6 @@
 //! Tree-sitter grammar provider.
 //!
-//! All grammars are served from the `tokensave-large-treesitters` bundled
-//! crate via a lazily-initialised lookup table.
+//! The lookup table registers the lite grammars and any optional bundles.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -70,10 +69,27 @@ mod rattle_grammar {
     pub const LANGUAGE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_rattle) };
 }
 
-/// Cached map of language key -> `Language` built once from the bundled crate.
+/// Cached map of language key -> `Language`.
 static LANGUAGES: LazyLock<HashMap<&'static str, Language>> = LazyLock::new(|| {
-    #[allow(unused_mut, reason = "feature-gated grammars are inserted below")]
-    let mut map: HashMap<&'static str, Language> = tokensave_large_treesitters::all_languages()
+    #[cfg(feature = "tokensave-large-treesitters")]
+    let grammars = tokensave_large_treesitters::all_languages();
+    #[cfg(not(feature = "tokensave-large-treesitters"))]
+    let grammars = {
+        use tokensave_lite_treesitters::languages::tree_sitter_typescript::LANGUAGE_TSX;
+
+        let mut grammars = tokensave_lite_treesitters::all_languages();
+        grammars.extend([
+            ("cpp", tree_sitter_cpp::LANGUAGE),
+            ("c_sharp", tree_sitter_c_sharp::LANGUAGE),
+            ("kotlin", arborium_kotlin::language()),
+            ("scala", tree_sitter_scala::LANGUAGE),
+            ("swift", tree_sitter_swift::LANGUAGE),
+            ("tsx", LANGUAGE_TSX),
+        ]);
+        grammars
+    };
+
+    let mut map: HashMap<&'static str, Language> = grammars
         .into_iter()
         .map(|(name, lang_fn)| (name, lang_fn.into()))
         .collect();
@@ -192,10 +208,35 @@ mod tests {
         assert!(super::language_for_path("Makefile").is_none());
     }
 
+    #[cfg(not(feature = "tokensave-large-treesitters"))]
+    #[test]
+    fn large_bundle_grammars_are_unavailable() {
+        assert!(super::try_language("fsharp").is_none());
+        assert!(super::language_for_path("example.proto").is_none());
+    }
+
     /// Every key that an extractor passes to `language()` must be present in the
     /// grammar table. Add new entries here whenever a new extractor is added.
     #[test]
     fn all_extractor_keys_are_registered() {
+        #[cfg(not(feature = "tokensave-large-treesitters"))]
+        let keys = [
+            "c",
+            "c_sharp",
+            "cpp",
+            "go",
+            "html",
+            "java",
+            "javascript",
+            "kotlin",
+            "python",
+            "rust",
+            "scala",
+            "swift",
+            "tsx",
+            "typescript",
+        ];
+        #[cfg(feature = "tokensave-large-treesitters")]
         #[rustfmt::skip]
         let keys = [
             "bash", "batch", "c", "c_sharp", "clojure", "cobol", "cpp", "dart",

@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tokensave_core::extraction::ts_provider;
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
@@ -50,10 +51,7 @@ const EXTERNAL_PREFIXES: &[&str] = &["CARGO_"];
 const LEGACY_TOKENSAVE_ENV_VARS: &[&str] = &["DISABLE_TOKENSAVE"];
 
 fn env_literals(source: &str) -> Vec<String> {
-    let language = tokensave_large_treesitters::all_languages()
-        .into_iter()
-        .find_map(|(name, language)| (name == "rust").then(|| language.into()))
-        .expect("bundled Rust grammar");
+    let language = ts_provider::try_language("rust").expect("bundled Rust grammar");
     let mut parser = Parser::new();
     parser
         .set_language(&language)

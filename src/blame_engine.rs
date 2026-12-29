@@ -93,10 +93,8 @@ pub fn log(
     use crate::extraction::ts_provider;
     use crate::redundancy::parse_file;
 
-    if !lang_key_is_known(language_key) {
-        return Err(format!("unknown language key '{language_key}'"));
-    }
-    let lang = ts_provider::language(language_key);
+    let lang = ts_provider::try_language(language_key)
+        .ok_or_else(|| format!("grammar unavailable for language key '{language_key}'"))?;
 
     let walk_result = walk_file_history(project_root, file, opts.max_commits)?;
     let commits_walked = walk_result.total_visited;
@@ -442,7 +440,9 @@ fn probe_rename_at_boundary(
         let Some(lang_key) = ts_lang_key_for_source(&cand, source) else {
             continue;
         };
-        let lang = ts_provider::language(lang_key);
+        let Some(lang) = ts_provider::try_language(lang_key) else {
+            continue;
+        };
         let source = &crate::extraction::c_api_macro::source_for_parse(lang_key, source);
         let Some(tree) = parse_file(source, &lang) else {
             continue;
@@ -667,9 +667,8 @@ fn ymd_hms_from_unix(mut ts: i64) -> (i32, u32, u32, u32, u32, u32) {
 
 /// Map a project-relative file path to the `ts_provider` language key.
 ///
-/// Returns `None` if the extension isn't recognised by any tree-sitter
-/// grammar bundled with `tokensave-large-treesitters`. Keys must match
-/// those accepted by `crate::extraction::ts_provider::language`.
+/// Returns `None` if the extension is unknown. A known language's grammar
+/// can still be unavailable in the current build.
 /// `.h` is C, C++ and Objective-C at once, and a wrong grammar parses shapes no stored node matches.
 pub fn ts_lang_key_for_source(path: &str, source: &str) -> Option<&'static str> {
     let key = ts_lang_key_from_path(path)?;
@@ -732,73 +731,11 @@ pub fn compute_target_fingerprint(
     use crate::extraction::ts_provider;
     use crate::redundancy::{compute_fingerprint, find_node_at_lines, parse_file};
 
-    // `ts_provider::language` panics on unknown keys, so guard first.
-    if !lang_key_is_known(language_key) {
-        return None;
-    }
-    let lang = ts_provider::language(language_key);
+    let lang = ts_provider::try_language(language_key)?;
     let source = crate::extraction::c_api_macro::source_for_parse(language_key, source);
     let tree = parse_file(&source, &lang)?;
     let node = find_node_at_lines(&tree, start_line, end_line)?;
     Some(compute_fingerprint(&source, node))
-}
-
-/// Returns true when `key` is registered in `ts_provider::LANGUAGES`.
-///
-/// `ts_provider::language` panics on unknown keys; this helper lets the
-/// engine reject them gracefully.
-fn lang_key_is_known(key: &str) -> bool {
-    matches!(
-        key,
-        "abap"
-            | "bash"
-            | "batch"
-            | "c"
-            | "c_sharp"
-            | "clojure"
-            | "cobol"
-            | "cpp"
-            | "dart"
-            | "dockerfile"
-            | "elixir"
-            | "erlang"
-            | "fortran"
-            | "fsharp"
-            | "glsl"
-            | "go"
-            | "gwbasic"
-            | "haskell"
-            | "java"
-            | "javascript"
-            | "julia"
-            | "kotlin"
-            | "lean"
-            | "lua"
-            | "msbasic2"
-            | "nix"
-            | "objc"
-            | "ocaml"
-            | "pascal"
-            | "perl"
-            | "php"
-            | "powershell"
-            | "protobuf"
-            | "python"
-            | "qbasic"
-            | "quint"
-            | "r"
-            | "ruby"
-            | "rust"
-            | "scala"
-            | "sql"
-            | "swift"
-            | "toml"
-            | "tsx"
-            | "typescript"
-            | "vbnet"
-            | "zig"
-    ) || (cfg!(feature = "lang-wgsl") && key == "wgsl")
-        || (cfg!(feature = "lang-hlsl") && key == "hlsl")
 }
 
 #[cfg(test)]
