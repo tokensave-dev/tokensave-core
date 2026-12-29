@@ -2415,6 +2415,7 @@ dependencies = [
  "tree-sitter-hlsl",
  "tree-sitter-html",
  "tree-sitter-language",
+ "tree-sitter-swift",
  "tree-sitter-systemverilog",
  "tree-sitter-vhdl",
  "walkdir 3.1.1",
@@ -2959,9 +2960,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-swift"
-version = "0.7.3"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe36052155b9dd69ca82b3b8f1b4ccfb2d867125ac1a4db1dd7331829242668c"
+checksum = "5b1189cdad97549bf91142e96acc8f2fcebdb88a7ce6f3fd791031534028b0c1"
 dependencies = [
  "cc",
  "tree-sitter-language",
