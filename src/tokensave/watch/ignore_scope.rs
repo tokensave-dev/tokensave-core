@@ -1,99 +1,185 @@
+//! The one evaluator of ignore rules. The scan, directory enumeration, both
+//! watcher modes and targeted refreshes all use it, so they agree on which
+//! paths a project's ignore files admit.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ignore::gitignore::{gitconfig_excludes_path, Gitignore, GitignoreBuilder};
 
+use super::project_exclusion::excludes_contents;
 use super::{is_checkout_root, MAX_PENDING_PATHS};
 
 const MAX_RULE_BYTES: usize = 1024 * 1024;
 
+/// Which rule files apply to a project.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Outside any repository, `.gitignore` files apply from every level.
+    Standalone,
+    /// Git rules apply up to the nearest repository boundary.
+    Repository,
+    /// Rules above the project ignore it as a whole. Indexing it was an
+    /// explicit choice, so only the rules inside the project apply.
+    ProjectOnly,
+}
+
+struct Project {
+    root: PathBuf,
+    /// `None` when the root cannot be resolved. Its rules are then unknown,
+    /// so nothing is admitted.
+    resolved: Option<(PathBuf, Reach)>,
+}
+
+/// The rules that apply directly inside one directory, nearest first and
+/// without empty files, so that checking an entry does not visit every
+/// directory above it.
+#[derive(Default)]
+struct Chain {
+    gitignore: Vec<Arc<Gitignore>>,
+    ignore: Vec<Arc<Gitignore>>,
+    exclude: Vec<Arc<Gitignore>>,
+    repository: bool,
+}
+
 pub(super) struct IgnoreScope {
+    project: Option<Project>,
     directories: HashMap<PathBuf, Rules>,
+    /// Keyed by directory. Valid for `project` only.
+    chains: HashMap<PathBuf, Arc<Chain>>,
     global: Option<Gitignore>,
+    remaining_directories: usize,
     remaining_rule_bytes: usize,
     pub(super) exhausted: bool,
 }
 
-impl Default for IgnoreScope {
-    fn default() -> Self {
-        Self {
-            directories: HashMap::new(),
-            global: None,
-            remaining_rule_bytes: MAX_RULE_BYTES,
-            exhausted: false,
-        }
-    }
-}
-
 struct Rules {
-    ignore: Gitignore,
+    ignore: Arc<Gitignore>,
     /// Loaded on first use, so that rules above the nearest repository
     /// boundary never count against the shared budget.
     git: Option<GitRules>,
     repository: bool,
-    canonical_path: Option<PathBuf>,
 }
 
 struct GitRules {
-    gitignore: Gitignore,
-    exclude: Gitignore,
+    gitignore: Arc<Gitignore>,
+    exclude: Arc<Gitignore>,
 }
 
 impl IgnoreScope {
-    pub(super) fn allows(&mut self, path: &Path, is_dir: bool, in_repository: bool) -> bool {
-        let Some((parent, name)) = path.parent().zip(path.file_name()) else {
-            return false;
-        };
-        let Some(local) = self.rules(parent) else {
-            return false;
-        };
-        let Some(canonical_parent) = local.canonical_path.clone() else {
-            return false;
-        };
-        let canonical_path = canonical_parent.join(name);
-        let ancestors = canonical_parent.ancestors().skip(1);
-        let mut gitignore = None;
-        let mut ignore = None;
-        let mut exclude = None;
-        let mut repository = false;
-        for (dir, candidate) in std::iter::once((parent, path))
-            .chain(ancestors.map(|dir| (dir, canonical_path.as_path())))
-        {
-            // Git rules stop at the nearest repository boundary. Outside Git,
-            // the walker reads .gitignore as a custom ignore file at any level.
-            if !in_repository || !repository {
-                let Some(git) = self.git_rules(dir) else {
-                    return false;
-                };
-                let matched = decision(&git.gitignore, candidate, is_dir);
-                if !in_repository && matched.is_some() {
-                    return matched == Some(true);
-                }
-                gitignore = gitignore.or(matched);
-                if !repository {
-                    exclude = exclude.or_else(|| decision(&git.exclude, candidate, is_dir));
-                }
-            }
-            let Some(rules) = self.rules(dir) else {
-                return false;
-            };
-            ignore = ignore.or_else(|| decision(&rules.ignore, candidate, is_dir));
-            repository |= rules.repository;
+    /// A scope without limits, matching what a full scan reads.
+    pub(super) fn unbounded() -> Self {
+        Self::with_budget(usize::MAX, usize::MAX)
+    }
+
+    /// A scope that gives up once a batch reads too many rule files.
+    pub(super) fn bounded() -> Self {
+        Self::with_budget(MAX_PENDING_PATHS, MAX_RULE_BYTES)
+    }
+
+    fn with_budget(directories: usize, rule_bytes: usize) -> Self {
+        Self {
+            project: None,
+            directories: HashMap::new(),
+            chains: HashMap::new(),
+            global: None,
+            remaining_directories: directories,
+            remaining_rule_bytes: rule_bytes,
+            exhausted: false,
         }
-        if let Some(allowed) = ignore.or(gitignore).or(exclude.filter(|_| repository)) {
+    }
+
+    /// Whether the rules that apply to the project at `root` admit `path`
+    /// itself. Callers check the directories above `path` separately, as a
+    /// walk does by not entering an ignored one.
+    pub(super) fn allows(&mut self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let Some((canonical_root, reach)) = self.resolve(root) else {
+            return false;
+        };
+        // Below the root the path stays as the walk spells it, so rules apply
+        // to a symlink's location in the project and not to its target.
+        let candidate = canonical_root.join(relative);
+        let Some(chain) = candidate.parent().and_then(|dir| self.chain(dir, reach)) else {
+            return false;
+        };
+        let first_match = |rules: &[Arc<Gitignore>]| {
+            rules
+                .iter()
+                .find_map(|rules| decision(rules, &candidate, is_dir))
+        };
+        if let Some(allowed) = first_match(&chain.gitignore)
+            .or_else(|| first_match(&chain.ignore))
+            .or_else(|| first_match(&chain.exclude))
+        {
             return allowed;
         }
-        !repository
+        !chain.repository
             || self
                 .global_rules()
-                .is_some_and(|rules| !rules.matched(canonical_path, is_dir).is_ignore())
+                .is_some_and(|rules| !rules.matched(&candidate, is_dir).is_ignore())
+    }
+
+    /// Resolves `root` once, and drops the chains of any other project.
+    fn resolve(&mut self, root: &Path) -> Option<(&Path, Reach)> {
+        if self
+            .project
+            .as_ref()
+            .is_none_or(|project| project.root != root)
+        {
+            self.chains.clear();
+            self.project = Some(Project {
+                root: root.to_path_buf(),
+                resolved: root.canonicalize().ok().map(|canonical| {
+                    let reach = Reach::of(&canonical);
+                    (canonical, reach)
+                }),
+            });
+        }
+        let (canonical, reach) = self.project.as_ref()?.resolved.as_ref()?;
+        Some((canonical, *reach))
+    }
+
+    /// The rules that apply inside `dir`, or `None` once the budget runs out.
+    fn chain(&mut self, dir: &Path, reach: Reach) -> Option<Arc<Chain>> {
+        if let Some(chain) = self.chains.get(dir) {
+            return Some(Arc::clone(chain));
+        }
+        let mut chain = Chain::default();
+        for level in dir.ancestors() {
+            if reach == Reach::Standalone || !chain.repository {
+                let git = self.git_rules(level)?;
+                push_rules(&mut chain.gitignore, &git.gitignore);
+                if !chain.repository {
+                    push_rules(&mut chain.exclude, &git.exclude);
+                }
+            }
+            let rules = self.rules(level)?;
+            push_rules(&mut chain.ignore, &rules.ignore);
+            chain.repository |= rules.repository;
+            if reach == Reach::ProjectOnly && self.is_project_root(level) {
+                break;
+            }
+        }
+        let chain = Arc::new(chain);
+        self.chains.insert(dir.to_path_buf(), Arc::clone(&chain));
+        Some(chain)
+    }
+
+    fn is_project_root(&self, dir: &Path) -> bool {
+        self.project
+            .as_ref()
+            .and_then(|project| project.resolved.as_ref())
+            .is_some_and(|(root, _)| root == dir)
     }
 
     fn rules(&mut self, dir: &Path) -> Option<&Rules> {
         if !self.directories.contains_key(dir) {
-            if self.exhausted || self.directories.len() == MAX_PENDING_PATHS {
+            if self.exhausted || self.remaining_directories == 0 {
                 self.exhausted = true;
                 return None;
             }
@@ -101,17 +187,20 @@ impl IgnoreScope {
                 self.exhausted = true;
                 return None;
             };
+            self.remaining_directories -= 1;
             self.directories.insert(dir.to_path_buf(), rules);
         }
         self.directories.get(dir)
     }
 
     fn git_rules(&mut self, dir: &Path) -> Option<&GitRules> {
-        if self.rules(dir)?.git.is_none() {
+        let rules = self.rules(dir)?;
+        if rules.git.is_none() {
+            let repository = rules.repository;
             if self.exhausted {
                 return None;
             }
-            let Some(git) = GitRules::read(dir, &mut self.remaining_rule_bytes) else {
+            let Some(git) = GitRules::read(dir, repository, &mut self.remaining_rule_bytes) else {
                 self.exhausted = true;
                 return None;
             };
@@ -135,26 +224,64 @@ impl IgnoreScope {
     }
 }
 
+impl Reach {
+    /// `root` must be canonical, so that its ancestors are the real ones.
+    fn of(root: &Path) -> Self {
+        let in_repository = root.ancestors().any(is_checkout_root);
+        if !is_checkout_root(root) && excludes_contents(root, in_repository) {
+            Self::ProjectOnly
+        } else if in_repository {
+            Self::Repository
+        } else {
+            Self::Standalone
+        }
+    }
+}
+
+/// An [`IgnoreScope`] a walker's filter can share between calls.
+pub(in crate::tokensave) struct ScanIgnore {
+    root: PathBuf,
+    /// `None` when the project does not honor ignore files.
+    scope: Option<Mutex<IgnoreScope>>,
+}
+
+impl ScanIgnore {
+    pub(in crate::tokensave) fn new(root: &Path, enabled: bool) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            scope: enabled.then(|| Mutex::new(IgnoreScope::unbounded())),
+        }
+    }
+
+    pub(in crate::tokensave) fn allows(&self, path: &Path, is_dir: bool) -> bool {
+        self.scope.as_ref().is_none_or(|scope| {
+            scope
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .allows(&self.root, path, is_dir)
+        })
+    }
+}
+
 impl Rules {
     fn read(dir: &Path, remaining: &mut usize) -> Option<Self> {
         Some(Self {
-            ignore: read_rules(dir, &dir.join(".ignore"), remaining)?,
+            ignore: Arc::new(read_rules(dir, &dir.join(".ignore"), remaining)?),
             git: None,
             repository: is_checkout_root(dir),
-            canonical_path: dir.canonicalize().ok(),
         })
     }
 }
 
 impl GitRules {
-    fn read(dir: &Path, remaining: &mut usize) -> Option<Self> {
-        let exclude = match exclude_path(dir) {
+    fn read(dir: &Path, repository: bool, remaining: &mut usize) -> Option<Self> {
+        let exclude = match repository.then(|| exclude_path(dir)).flatten() {
             Some(path) => read_rules(dir, &path, remaining)?,
             None => Gitignore::empty(),
         };
         Some(Self {
-            gitignore: read_rules(dir, &dir.join(".gitignore"), remaining)?,
-            exclude,
+            gitignore: Arc::new(read_rules(dir, &dir.join(".gitignore"), remaining)?),
+            exclude: Arc::new(exclude),
         })
     }
 }
@@ -180,7 +307,9 @@ fn read_rules(dir: &Path, path: &Path, remaining: &mut usize) -> Option<Gitignor
     };
     // The extra byte distinguishes an exact fit from an incomplete rule file.
     let mut bytes = Vec::new();
-    let read = file.take(*remaining as u64 + 1).read_to_end(&mut bytes);
+    let read = file
+        .take((*remaining as u64).saturating_add(1))
+        .read_to_end(&mut bytes);
     *remaining = remaining.checked_sub(bytes.len())?;
     if read.is_err() {
         let complete_lines = bytes
@@ -201,6 +330,12 @@ fn read_rules(dir: &Path, path: &Path, remaining: &mut usize) -> Option<Gitignor
         let _ = builder.add_line(Some(path.to_path_buf()), rule);
     }
     Some(builder.build().unwrap_or_else(|_| Gitignore::empty()))
+}
+
+fn push_rules(chain: &mut Vec<Arc<Gitignore>>, rules: &Arc<Gitignore>) {
+    if !rules.is_empty() {
+        chain.push(Arc::clone(rules));
+    }
 }
 
 fn decision(rules: &Gitignore, candidate: &Path, is_dir: bool) -> Option<bool> {
@@ -235,17 +370,17 @@ mod tests {
         fs::write(root.join(".ignore"), local)?;
         fs::write(child.join(".gitignore"), b"!keep.rs\nkeep.rs\n")?;
 
-        let mut scope = IgnoreScope::default();
-        assert!(scope.allows(&root.join("keep.rs"), false, false));
+        let mut scope = IgnoreScope::bounded();
+        assert!(scope.allows(root, &root.join("keep.rs"), false));
         assert!(!scope.exhausted);
-        assert!(scope.allows(&root.join("keep.rs"), false, false));
-        assert!(!scope.allows(&child.join("keep.rs"), false, false));
+        assert!(scope.allows(root, &root.join("keep.rs"), false));
+        assert!(!scope.allows(root, &child.join("keep.rs"), false));
         assert!(
             scope.exhausted,
             "the next rule file exceeds the shared budget"
         );
-        assert!(!scope.allows(&child.join("keep.rs"), false, false));
-        assert!(scope.allows(&root.join("keep.rs"), false, false));
+        assert!(!scope.allows(root, &child.join("keep.rs"), false));
+        assert!(scope.allows(root, &root.join("keep.rs"), false));
         Ok(())
     }
 

@@ -1707,6 +1707,24 @@ impl TokenSave {
         false
     }
 
+    /// Whether ignore rules leave the existing file at `path` in the index: a
+    /// default-excluded artifact must be tracked by Git, and any other file
+    /// must be admitted by the ignore files or a force-include glob.
+    pub(super) fn rules_admit_existing_file(
+        &self,
+        prune: &mut Option<ScanDirPrune>,
+        ignore: &mut super::WatchIgnore,
+        path: &str,
+        absolute: &Path,
+    ) -> bool {
+        if self.uses_tracked_artifact_policy(path) {
+            let prune = prune.get_or_insert_with(|| ScanDirPrune::new(self));
+            self.is_tracked_artifact_in_scope(prune, ignore, path, absolute)
+        } else {
+            self.gitignore_admits_file(path, absolute, ignore)
+        }
+    }
+
     /// Index/reexamine the given file paths, updating their graph nodes and edges.
     /// This is a focused, single-shot operation used by `sync_if_stale`.
     pub(crate) async fn sync_single_files(&self, file_paths: &[String]) -> Result<()> {
@@ -1756,17 +1774,17 @@ impl TokenSave {
         let mut gitignore_cache = super::WatchIgnore::default();
         for path in file_paths {
             let absolute = project_root.join(&path);
-            // A file below a nested Git checkout is outside the scan (#865). Its
-            // row is from an earlier index, so it takes the removal branch.
+            // A file below a nested Git checkout is outside the scan (#865), as
+            // is one the ignore rules now exclude. Its row is from an earlier
+            // index, so it takes the removal branch.
             if absolute.exists()
                 && !self.is_below_nested_checkout(&path)
-                && (!self.uses_tracked_artifact_policy(&path)
-                    || self.is_tracked_artifact_in_scope(
-                        tracked_prune.get_or_insert_with(|| ScanDirPrune::new(self)),
-                        &mut gitignore_cache,
-                        &path,
-                        &absolute,
-                    ))
+                && self.rules_admit_existing_file(
+                    &mut tracked_prune,
+                    &mut gitignore_cache,
+                    &path,
+                    &absolute,
+                )
             {
                 // A previously detected source can become unsupported. Targeted
                 // MCP refreshes must remove its old symbols as full sync does.
@@ -2987,41 +3005,7 @@ impl TokenSave {
         skipped_exts: &mut HashMap<String, usize>,
     ) -> Vec<String> {
         if self.config.git_ignore {
-            let in_repository = super::watch::has_git_ignore_boundary(&self.project_root);
-            let files = self.scan_files_with_gitignore(supported_exts, skipped_exts, in_repository);
-            if files.is_empty()
-                && super::watch::may_be_excluded_from_above(&self.project_root, in_repository)
-            {
-                // A project without its own checkout can be ignored as a whole
-                // by rules above its root. Any other empty scan inside a
-                // repository is legitimate.
-                let canonical_root = self.project_root.canonicalize().ok();
-                let has_source = WalkDir::new(&self.project_root)
-                    .follow_links(true)
-                    .max_depth(2)
-                    .into_iter()
-                    .filter_entry(|e| {
-                        if e.depth() > 0 && e.path_is_symlink() && e.file_type().is_dir() {
-                            return !reenters_project_root(e.path(), canonical_root.as_deref());
-                        }
-                        true
-                    })
-                    .filter_map(std::result::Result::ok)
-                    .any(|e| {
-                        e.file_type().is_file()
-                            && e.path()
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| supported_exts.contains(&ext))
-                    });
-                if has_source {
-                    eprintln!("warning: gitignore-aware scan found no files; falling back to plain walk (project may be gitignored by parent repo)");
-                    // Don't double-count skips from the aborted first walk.
-                    skipped_exts.clear();
-                    return self.scan_files_walkdir(supported_exts, skipped_exts);
-                }
-            }
-            files
+            self.scan_files_with_gitignore(supported_exts, skipped_exts)
         } else {
             self.scan_files_walkdir(supported_exts, skipped_exts)
         }
@@ -3077,7 +3061,7 @@ impl TokenSave {
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
             && crate::config::path_exclusion(rel, &self.config, true).is_none()
             && prune.reaches_tracked_file(rel)
-            && self.gitignore_admits_tracked_file(rel, path, ignore)
+            && self.gitignore_admits_file(rel, path, ignore)
     }
 
     pub(super) fn is_tracked_artifact_in_scope(
@@ -3251,12 +3235,13 @@ impl TokenSave {
         files
     }
 
-    /// Walk using the `ignore` crate, which respects `.gitignore` rules,
+    /// Walk that respects `.gitignore` and `.ignore` files,
     /// `.git/info/exclude`, and the user's global gitignore.
     ///
-    /// Standalone projects read `.gitignore` as a custom ignore file.
-    /// Git projects use the walker's repository-aware rules so an enclosing
-    /// repository cannot supply `.gitignore` rules for a nested checkout.
+    /// [`super::watch::ScanIgnore`] evaluates the rules, as it does for the
+    /// watcher and targeted refreshes. The `ignore` crate's own filters stay
+    /// off because they cannot rank `.gitignore` above `.ignore` and also stop
+    /// it at a repository boundary.
     ///
     /// The crate's built-in hidden filter is disabled and hidden entries are
     /// filtered manually instead (directories pruned in `filter_entry`, files
@@ -3266,7 +3251,6 @@ impl TokenSave {
         &self,
         supported_exts: &[&str],
         skipped_exts: &mut HashMap<String, usize>,
-        in_repository: bool,
     ) -> Vec<String> {
         let manifest = self.manifest();
         // Manifest entries behave like include globs for hidden-path
@@ -3287,15 +3271,17 @@ impl TokenSave {
         // feeds the same exclude list.
         let prune = ScanDirPrune::new(self);
         let mut builder = ignore::WalkBuilder::new(&self.project_root);
-        let walker = super::watch::configure_gitignore(&mut builder, true, in_repository)
+        let ignore = super::watch::ScanIgnore::new(&self.project_root, true);
+        let walker = builder
+            .standard_filters(false) // hidden entries are filtered manually below
             .follow_links(true)
-            .hidden(false) // hidden entries are filtered manually below
             .filter_entry(move |e| {
-                // Only prune directories; files are filtered later by accept_file.
-                if e.file_type().is_some_and(|ft| ft.is_dir()) {
-                    return prune.keeps(e.path(), e.depth(), e.path_is_symlink());
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                // Files are filtered further by accept_file.
+                if is_dir && !prune.keeps(e.path(), e.depth(), e.path_is_symlink()) {
+                    return false;
                 }
-                true
+                e.depth() == 0 || ignore.allows(e.path(), is_dir)
             })
             .build();
 

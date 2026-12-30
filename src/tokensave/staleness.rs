@@ -94,6 +94,7 @@ impl TokenSave {
     /// A file is reported stale when any of:
     /// - it is in the DB and its on-disk modification time or size differs,
     /// - it is in the DB but no longer exists on disk (deletion — DB needs cleanup),
+    /// - it is in the DB but the ignore rules now exclude it (same cleanup),
     /// - it exists on disk but has no DB record (new file — needs indexing).
     ///
     /// A file that exists in neither the DB nor on disk is out of scope and
@@ -121,18 +122,17 @@ impl TokenSave {
                 continue;
             };
             let abs_path = self.project_root.join(&normalized);
-            // A file below a nested Git checkout is outside the scan (#865). It
-            // counts as absent: a row for it needs cleanup, and no row is
-            // made for it.
+            // A file below a nested Git checkout is outside the scan (#865), as
+            // is one the ignore rules exclude. It counts as absent: a row for
+            // it needs cleanup, and no row is made for it.
             let file_exists = abs_path.exists()
                 && !self.is_below_nested_checkout(&normalized)
-                && (!self.uses_tracked_artifact_policy(&normalized)
-                    || self.is_tracked_artifact_in_scope(
-                        scan.get_or_insert_with(|| super::indexing::ScanDirPrune::new(self)),
-                        &mut gitignore_cache,
-                        &normalized,
-                        &abs_path,
-                    ));
+                && self.rules_admit_existing_file(
+                    &mut scan,
+                    &mut gitignore_cache,
+                    &normalized,
+                    &abs_path,
+                );
             if let Ok(Some(record)) = self.db.get_file(&normalized).await {
                 if !file_exists {
                     // Indexed but deleted — DB needs cleanup.
