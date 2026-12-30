@@ -13,6 +13,7 @@ use super::{
 };
 
 mod ignore_scope;
+mod project_exclusion;
 
 /// Most distinct paths one watcher batch collects before it becomes a
 /// reconciliation. Shared with the host's watcher.
@@ -79,7 +80,7 @@ pub(super) fn is_checkout_root(dir: &Path) -> bool {
 /// Whether an empty scan of `root` may come from rules that exclude the whole
 /// project from above, rather than from rules that apply to its files.
 pub(super) fn may_be_excluded_from_above(root: &Path, in_repository: bool) -> bool {
-    !in_repository || (!is_checkout_root(root) && IgnoreScope::excludes_contents(root))
+    !in_repository || (!is_checkout_root(root) && project_exclusion::excludes_contents(root))
 }
 
 pub(super) fn configure_gitignore(

@@ -1,0 +1,142 @@
+//! Tells a project that is ignored as a whole from one whose files are
+//! ignored selectively.
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use ignore::gitignore::{gitconfig_excludes_path, GitignoreBuilder};
+
+use super::ignore_scope::exclude_path;
+use super::is_checkout_root;
+
+/// Dissimilar child names. Only a rule that covers all of a directory's
+/// contents realistically matches every one of them.
+const PROBE_NAMES: [&str; 2] = ["tokensave-ignore-probe", "0"];
+
+/// Whether rules above `root` exclude everything in it, as `project/**` does,
+/// rather than only some of its files, as `*.rs` or `*` with `!*.toml` does.
+/// `root` must lie inside a repository without being a checkout root itself.
+///
+/// Rules are visited from the highest precedence to the lowest. An exception
+/// overrides only the rules visited after it, so whichever comes first
+/// decides: an exception that can apply inside `root`, or a rule that covers
+/// all of its contents.
+pub(super) fn excludes_contents(root: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    for (dir, file) in rule_files(&root) {
+        for line in read_lines(&file).iter().rev() {
+            match effect(&dir, line, &root) {
+                Effect::Readmits => return false,
+                Effect::ExcludesAll => return true,
+                Effect::Other => {}
+            }
+        }
+    }
+    false
+}
+
+enum Effect {
+    /// An exception that can apply to something inside the project.
+    Readmits,
+    /// Ignores everything inside the project.
+    ExcludesAll,
+    /// Does not concern the project, or ignores only part of it.
+    Other,
+}
+
+/// Rule files that apply to `root` from above, each with the directory its
+/// patterns are relative to, from the highest precedence to the lowest.
+fn rule_files(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut files: Vec<_> = root
+        .ancestors()
+        .skip(1)
+        .map(|dir| (dir.to_path_buf(), dir.join(".ignore")))
+        .collect();
+    let mut checkout = None;
+    for dir in root.ancestors().skip(1) {
+        files.push((dir.to_path_buf(), dir.join(".gitignore")));
+        // Git rules stop at the nearest repository boundary.
+        if is_checkout_root(dir) {
+            checkout = Some(dir);
+            break;
+        }
+    }
+    if let Some((dir, exclude)) = checkout.and_then(|dir| Some((dir, exclude_path(dir)?))) {
+        files.push((dir.to_path_buf(), exclude));
+    }
+    // The ignore walker resolves global rules against the current directory.
+    if let Some(global) = std::env::current_dir().ok().zip(gitconfig_excludes_path()) {
+        files.push(global);
+    }
+    files
+}
+
+fn read_lines(file: &Path) -> Vec<String> {
+    let Ok(file) = File::open(file) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = BufReader::new(file).lines().map_while(Result::ok).collect();
+    if let Some(first) = lines.first_mut() {
+        *first = first.trim_start_matches('\u{feff}').to_owned();
+    }
+    lines
+}
+
+fn effect(dir: &Path, line: &str, root: &Path) -> Effect {
+    if line.trim().is_empty() || line.starts_with('#') {
+        return Effect::Other;
+    }
+    if let Some(pattern) = line.strip_prefix('!') {
+        return if can_match_inside(pattern, dir, root) {
+            Effect::Readmits
+        } else {
+            Effect::Other
+        };
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    if builder.add_line(None, line).is_err() {
+        return Effect::Other;
+    }
+    let Ok(rule) = builder.build() else {
+        return Effect::Other;
+    };
+    let covers_all = PROBE_NAMES
+        .iter()
+        .all(|name| rule.matched(root.join(name), false).is_ignore());
+    if covers_all {
+        Effect::ExcludesAll
+    } else {
+        Effect::Other
+    }
+}
+
+/// Whether `pattern`, relative to `dir`, can match a path below `root`.
+/// Errs towards `true`, which keeps the ignore rules in force.
+fn can_match_inside(pattern: &str, dir: &Path, root: &Path) -> bool {
+    let pattern = pattern.trim_end();
+    let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+    if !pattern.contains('/') {
+        // Without an inner slash, a pattern matches at any depth.
+        return true;
+    }
+    let Ok(project) = root.strip_prefix(dir) else {
+        return true;
+    };
+    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+    let mut segments = pattern.split('/');
+    for component in project.components() {
+        match segments.next() {
+            None => return false,
+            Some("**") => return true,
+            Some(segment) => {
+                let is_glob = segment.contains(['*', '?', '[', '{', '\\']);
+                if !is_glob && component.as_os_str() != segment {
+                    return false;
+                }
+            }
+        }
+    }
+    segments.next().is_some()
+}
