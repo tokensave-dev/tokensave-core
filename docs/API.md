@@ -113,6 +113,14 @@ Hosts can enable remote mutations through the optional `IssueWriter` contract
 after authorizing writes. Archive sync only calls the read provider. The next
 import can bring the authoritative remote issue into the archive.
 
+### Adapter API compatibility
+
+Adapters may construct `Issue` and `IssuePage` with struct literals and match
+`IssueWrite` and `PageProgress` exhaustively. Core treats new public fields and
+enum variants as source-breaking changes for these types. Such changes require
+a SemVer-breaking Core release (the next minor version while Core is at
+`0.x`) and migration notes for adapter authors.
+
 ## Checkout index lifecycle
 
 After indexing or syncing, hosts can request `tracked_file_skip_report(false)`
