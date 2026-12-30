@@ -21,6 +21,11 @@ const PROBE_NAMES: [&str; 2] = ["tokensave-ignore-probe", "0"];
 /// overrides only the rules visited after it, so whichever comes first
 /// decides: an exception that can apply inside `root`, or a rule that covers
 /// all of its contents.
+///
+/// The project's own rule files take part because their exceptions can
+/// override rules from above. If they cover all of its contents themselves,
+/// the project asked for an empty scan. Rule files deeper in the project need
+/// no check: Git does not enter a directory unless an exception readmits it.
 pub(super) fn excludes_contents(root: &Path) -> bool {
     let Ok(root) = root.canonicalize() else {
         return false;
@@ -29,7 +34,7 @@ pub(super) fn excludes_contents(root: &Path) -> bool {
         for line in read_lines(&file).iter().rev() {
             match effect(&dir, line, &root) {
                 Effect::Readmits => return false,
-                Effect::ExcludesAll => return true,
+                Effect::ExcludesAll => return dir != root,
                 Effect::Other => {}
             }
         }
@@ -46,16 +51,15 @@ enum Effect {
     Other,
 }
 
-/// Rule files that apply to `root` from above, each with the directory its
+/// Rule files that apply directly inside `root`, each with the directory its
 /// patterns are relative to, from the highest precedence to the lowest.
 fn rule_files(root: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut files: Vec<_> = root
         .ancestors()
-        .skip(1)
         .map(|dir| (dir.to_path_buf(), dir.join(".ignore")))
         .collect();
     let mut checkout = None;
-    for dir in root.ancestors().skip(1) {
+    for dir in root.ancestors() {
         files.push((dir.to_path_buf(), dir.join(".gitignore")));
         // Git rules stop at the nearest repository boundary.
         if is_checkout_root(dir) {
