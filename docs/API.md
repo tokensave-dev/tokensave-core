@@ -120,6 +120,17 @@ for counts by reason. The same call works for status. Pass `true` for details
 such as the matching exclude pattern or the actual size and configured limit.
 The report uses the current checkout and scan policy and is available on demand.
 
+A host can opt into indexing generated Java already present in the checkout
+by adding a project-relative source glob to the project config's
+`force_include`, such as `build/generated/sources/api/**/*.java`. This admits
+matching ignored and untracked files. When the path lies in a built-in
+excluded directory, remove its matching pattern from `default_exclude`.
+For example, remove `**/build/**` and keep `build/` in `.gitignore` to admit
+only the generated source glob within that ignored tree. Explicit `exclude`
+patterns and the file size limit still apply. The engine indexes the files
+at their existing paths and removes their graph data on sync when they
+disappear.
+
 `TokenSave::ensure_initialized(root)` opens the index of a checkout (the
 main one or a linked worktree), creating it first when the checkout has none
 (#34, ADR 0001). Hosts call it after deciding that `root` should be
