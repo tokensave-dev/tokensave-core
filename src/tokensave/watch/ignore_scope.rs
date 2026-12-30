@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{gitconfig_excludes_path, Gitignore, GitignoreBuilder};
 
-use super::MAX_PENDING_PATHS;
+use super::{is_checkout_root, MAX_PENDING_PATHS};
 
 const MAX_RULE_BYTES: usize = 1024 * 1024;
 
@@ -28,11 +28,17 @@ impl Default for IgnoreScope {
 }
 
 struct Rules {
-    gitignore: Gitignore,
     ignore: Gitignore,
-    exclude: Gitignore,
+    /// Loaded on first use, so that rules above the nearest repository
+    /// boundary never count against the shared budget.
+    git: Option<GitRules>,
     repository: bool,
     canonical_path: Option<PathBuf>,
+}
+
+struct GitRules {
+    gitignore: Gitignore,
+    exclude: Gitignore,
 }
 
 impl IgnoreScope {
@@ -55,22 +61,26 @@ impl IgnoreScope {
         for (dir, candidate) in std::iter::once((parent, path))
             .chain(ancestors.map(|dir| (dir, canonical_path.as_path())))
         {
+            // Git rules stop at the nearest repository boundary. Outside Git,
+            // the walker reads .gitignore as a custom ignore file at any level.
+            if !in_repository || !repository {
+                let Some(git) = self.git_rules(dir) else {
+                    return false;
+                };
+                let matched = decision(&git.gitignore, candidate, is_dir);
+                if !in_repository && matched.is_some() {
+                    return matched == Some(true);
+                }
+                gitignore = gitignore.or(matched);
+                if !repository {
+                    exclude = exclude.or_else(|| decision(&git.exclude, candidate, is_dir));
+                }
+            }
             let Some(rules) = self.rules(dir) else {
                 return false;
             };
-            if in_repository {
-                if !repository && gitignore.is_none() {
-                    gitignore = decision(&rules.gitignore, candidate, is_dir);
-                }
-            } else if let Some(allowed) = decision(&rules.gitignore, candidate, is_dir) {
-                // Outside Git, the walker treats .gitignore as a custom ignore file.
-                return allowed;
-            }
             ignore = ignore.or_else(|| decision(&rules.ignore, candidate, is_dir));
-            if !repository {
-                exclude = exclude.or_else(|| decision(&rules.exclude, candidate, is_dir));
-                repository = rules.repository;
-            }
+            repository |= rules.repository;
         }
         if let Some(allowed) = ignore.or(gitignore).or(exclude.filter(|_| repository)) {
             return allowed;
@@ -96,6 +106,20 @@ impl IgnoreScope {
         self.directories.get(dir)
     }
 
+    fn git_rules(&mut self, dir: &Path) -> Option<&GitRules> {
+        if self.rules(dir)?.git.is_none() {
+            if self.exhausted {
+                return None;
+            }
+            let Some(git) = GitRules::read(dir, &mut self.remaining_rule_bytes) else {
+                self.exhausted = true;
+                return None;
+            };
+            self.directories.get_mut(dir)?.git = Some(git);
+        }
+        self.directories.get(dir)?.git.as_ref()
+    }
+
     fn global_rules(&mut self) -> Option<&Gitignore> {
         if self.global.is_none() && !self.exhausted {
             let source = std::env::current_dir()
@@ -113,10 +137,19 @@ impl IgnoreScope {
 
 impl Rules {
     fn read(dir: &Path, remaining: &mut usize) -> Option<Self> {
+        Some(Self {
+            ignore: read_rules(dir, &dir.join(".ignore"), remaining)?,
+            git: None,
+            repository: is_checkout_root(dir),
+            canonical_path: dir.canonicalize().ok(),
+        })
+    }
+}
+
+impl GitRules {
+    fn read(dir: &Path, remaining: &mut usize) -> Option<Self> {
         let git = dir.join(".git");
-        let git_type = git.metadata().ok().map(|metadata| metadata.file_type());
-        let repository = git_type.is_some() || dir.join(".jj").exists();
-        let common_dir = if git_type.is_some_and(|kind| kind.is_file()) {
+        let common_dir = if git.is_file() {
             gix::open(dir)
                 .ok()
                 .map(|repo| repo.common_dir().to_path_buf())
@@ -129,10 +162,7 @@ impl Rules {
         };
         Some(Self {
             gitignore: read_rules(dir, &dir.join(".gitignore"), remaining)?,
-            ignore: read_rules(dir, &dir.join(".ignore"), remaining)?,
             exclude,
-            repository,
-            canonical_path: dir.canonicalize().ok(),
         })
     }
 }

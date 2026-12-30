@@ -1,6 +1,6 @@
 use std::fs;
 
-use tokensave_core::tokensave::TokenSave;
+use tokensave_core::tokensave::{TokenSave, WatchIgnore, WatchedChange};
 
 #[tokio::test]
 async fn nested_repository_honors_its_own_ignore_rules() {
@@ -60,4 +60,57 @@ async fn nested_repository_honors_its_own_ignore_rules() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn ignored_project_without_its_own_checkout_uses_the_fallback_scan() {
+    let outer = tempfile::tempdir().expect("outer repository");
+    let outer = outer.path().canonicalize().expect("absolute fixture path");
+    gix::init(&outer).expect("initialize outer repository");
+    fs::write(outer.join(".gitignore"), "project/**\n").expect("outer ignore rules");
+    let root = outer.join("project");
+    fs::create_dir(&root).expect("project directory");
+    fs::write(root.join("app.rs"), "pub fn app() {}").expect("application source");
+
+    let index = TokenSave::init(&root).await.expect("initialize index");
+    index.index_all().await.expect("index ignored project");
+    assert!(index.db().get_file("app.rs").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn outer_git_rules_do_not_exhaust_the_nested_kqueue_budget() {
+    const OVERSIZED_RULES: usize = 1024 * 1024 + 1;
+
+    let outer = tempfile::tempdir().expect("outer repository");
+    let outer = outer.path().canonicalize().expect("absolute fixture path");
+    gix::init(&outer).expect("initialize outer repository");
+    let oversized = format!("#{}\n", "x".repeat(OVERSIZED_RULES));
+    fs::write(outer.join(".gitignore"), &oversized).expect("outer ignore rules");
+    let info = outer.join(".git").join("info");
+    fs::create_dir_all(&info).expect("outer info directory");
+    fs::write(info.join("exclude"), &oversized).expect("outer exclude rules");
+    fs::write(outer.join(".ignore"), "blocked.rs\n").expect("outer .ignore rules");
+
+    let root = outer.join("project");
+    fs::create_dir(&root).expect("project directory");
+    gix::init(&root).expect("initialize nested repository");
+    fs::write(root.join(".gitignore"), "!app.rs\n").expect("nested ignore rules");
+    let app = root.join("app.rs");
+    let blocked = root.join("blocked.rs");
+    fs::write(&app, "pub fn app() {}").expect("application source");
+    fs::write(&blocked, "pub fn blocked() {}").expect("ignored source");
+
+    let index = TokenSave::init(&root).await.expect("initialize index");
+    let changes = [app, blocked].map(|path| WatchedChange {
+        path,
+        structural: false,
+    });
+    let ordinary = index.plan_watch_batch(&changes).await;
+    let mut ignore = WatchIgnore::kqueue();
+    let kqueue = index
+        .plan_watch_batch_with_ignore(&changes, &mut ignore)
+        .await;
+    assert!(!ignore.exhausted(), "outer Git rules are out of scope");
+    assert_eq!(kqueue, ordinary);
+    assert_eq!(kqueue.files, ["app.rs"]);
 }

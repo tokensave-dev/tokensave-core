@@ -67,8 +67,13 @@ impl WatchIgnore {
 /// Mirrors the Git/Jujutsu markers recognized by the ignore walker. A `.git`
 /// file supplies the boundary for linked worktrees and submodules.
 pub(super) fn has_git_ignore_boundary(root: &Path) -> bool {
-    root.ancestors()
-        .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+    root.ancestors().any(is_checkout_root)
+}
+
+/// Whether `dir` itself holds a Git/Jujutsu marker, as opposed to lying
+/// inside a checkout rooted further up.
+pub(super) fn is_checkout_root(dir: &Path) -> bool {
+    dir.join(".git").exists() || dir.join(".jj").exists()
 }
 
 pub(super) fn configure_gitignore(
