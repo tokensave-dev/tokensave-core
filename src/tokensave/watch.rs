@@ -76,6 +76,12 @@ pub(super) fn is_checkout_root(dir: &Path) -> bool {
     dir.join(".git").exists() || dir.join(".jj").exists()
 }
 
+/// Whether an empty scan of `root` may come from rules that exclude the whole
+/// project from above, rather than from rules that apply to its files.
+pub(super) fn may_be_excluded_from_above(root: &Path, in_repository: bool) -> bool {
+    !in_repository || (!is_checkout_root(root) && IgnoreScope::excludes_contents(root))
+}
+
 pub(super) fn configure_gitignore(
     builder: &mut ignore::WalkBuilder,
     enabled: bool,

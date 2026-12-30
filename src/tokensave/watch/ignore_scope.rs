@@ -9,6 +9,10 @@ use super::{is_checkout_root, MAX_PENDING_PATHS};
 
 const MAX_RULE_BYTES: usize = 1024 * 1024;
 
+/// A child name no realistic rule singles out, so only a rule covering all of
+/// a directory's contents matches it.
+const PROBE_NAME: &str = "tokensave-ignore-probe";
+
 pub(super) struct IgnoreScope {
     directories: HashMap<PathBuf, Rules>,
     global: Option<Gitignore>,
@@ -42,6 +46,27 @@ struct GitRules {
 }
 
 impl IgnoreScope {
+    /// Whether rules above `root` exclude everything in it, as `project/**`
+    /// does, rather than only some of its files, as `*.rs` does. `root` must
+    /// lie inside a repository without being a checkout root itself.
+    pub(super) fn excludes_contents(root: &Path) -> bool {
+        let Ok(root) = root.canonicalize() else {
+            return false;
+        };
+        // The scan reads rules without a budget, so this check must as well.
+        let mut scope = Self {
+            remaining_rule_bytes: usize::MAX / 2,
+            ..Self::default()
+        };
+        let probe = root.join(PROBE_NAME);
+        // Rules such as `*` with `!*/` ignore files but still admit
+        // directories, and so do not exclude the project as a whole.
+        [false, true].into_iter().all(|is_dir| {
+            let levels = root.ancestors().skip(1).map(|dir| (dir, probe.as_path()));
+            !scope.admits(levels, &probe, is_dir, true)
+        })
+    }
+
     pub(super) fn allows(&mut self, path: &Path, is_dir: bool, in_repository: bool) -> bool {
         let Some((parent, name)) = path.parent().zip(path.file_name()) else {
             return false;
@@ -54,13 +79,25 @@ impl IgnoreScope {
         };
         let canonical_path = canonical_parent.join(name);
         let ancestors = canonical_parent.ancestors().skip(1);
+        let levels = std::iter::once((parent, path))
+            .chain(ancestors.map(|dir| (dir, canonical_path.as_path())));
+        self.admits(levels, &canonical_path, is_dir, in_repository)
+    }
+
+    /// Applies the rules of each directory in `levels`, nearest first, to the
+    /// candidate path paired with it.
+    fn admits<'a>(
+        &mut self,
+        levels: impl Iterator<Item = (&'a Path, &'a Path)>,
+        canonical_path: &Path,
+        is_dir: bool,
+        in_repository: bool,
+    ) -> bool {
         let mut gitignore = None;
         let mut ignore = None;
         let mut exclude = None;
         let mut repository = false;
-        for (dir, candidate) in std::iter::once((parent, path))
-            .chain(ancestors.map(|dir| (dir, canonical_path.as_path())))
-        {
+        for (dir, candidate) in levels {
             // Git rules stop at the nearest repository boundary. Outside Git,
             // the walker reads .gitignore as a custom ignore file at any level.
             if !in_repository || !repository {

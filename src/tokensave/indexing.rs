@@ -2989,10 +2989,12 @@ impl TokenSave {
         if self.config.git_ignore {
             let in_repository = super::watch::has_git_ignore_boundary(&self.project_root);
             let files = self.scan_files_with_gitignore(supported_exts, skipped_exts, in_repository);
-            if files.is_empty() && !super::watch::is_checkout_root(&self.project_root) {
-                // A project without its own checkout can inherit ignore rules
-                // from above its root, including from an enclosing repository
-                // that ignores it. An empty scan of a checkout is legitimate.
+            if files.is_empty()
+                && super::watch::may_be_excluded_from_above(&self.project_root, in_repository)
+            {
+                // A project without its own checkout can be ignored as a whole
+                // by rules above its root. Any other empty scan inside a
+                // repository is legitimate.
                 let canonical_root = self.project_root.canonicalize().ok();
                 let has_source = WalkDir::new(&self.project_root)
                     .follow_links(true)

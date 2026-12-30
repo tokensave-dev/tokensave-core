@@ -114,3 +114,34 @@ async fn outer_git_rules_do_not_exhaust_the_nested_kqueue_budget() {
     assert_eq!(kqueue, ordinary);
     assert_eq!(kqueue.files, ["app.rs"]);
 }
+
+#[tokio::test]
+async fn project_inside_a_nested_checkout_keeps_an_empty_scan() {
+    // The second rule set ignores every file but keeps directories visible,
+    // so it does not exclude the project as a whole either.
+    for rules in ["*.rs\n", "*\n!*/\n!*.toml\n"] {
+        let outer = tempfile::tempdir().expect("outer repository");
+        let outer = outer.path().canonicalize().expect("absolute fixture path");
+        gix::init(&outer).expect("initialize outer repository");
+        let nested = outer.join("nested");
+        fs::create_dir(&nested).expect("nested directory");
+        gix::init(&nested).expect("initialize nested repository");
+        fs::write(nested.join(".gitignore"), rules).expect("nested ignore rules");
+        let root = nested.join("workspace");
+        fs::create_dir(&root).expect("project directory");
+        let report = root.join("report.rs");
+        fs::write(&report, "pub fn report() {}").expect("ignored report");
+
+        let index = TokenSave::init(&root).await.expect("initialize index");
+        index.index_all().await.expect("index nested project");
+        assert!(
+            index.db().get_file("report.rs").await.unwrap().is_none(),
+            "{rules:?} explains the empty scan"
+        );
+        let changes = [WatchedChange {
+            path: report,
+            structural: false,
+        }];
+        assert!(index.plan_watch_batch(&changes).await.files.is_empty());
+    }
+}
