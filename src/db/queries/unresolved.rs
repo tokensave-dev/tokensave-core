@@ -3,9 +3,18 @@ use super::*;
 use crate::profile::DbOp;
 use crate::resolution::simple_ref_name;
 
-// ---------------------------------------------------------------------------
-// Unresolved reference operations
-// ---------------------------------------------------------------------------
+// Seven parameters per row keep this under SQLite's 999-variable limit
+// even on builds that use the older default.
+const UNRESOLVED_REF_BATCH_SIZE: usize = 128;
+
+fn unresolved_ref_insert_sql(rows: usize) -> String {
+    let values = vec!["(?, ?, ?, ?, ?, ?, ?)"; rows].join(", ");
+    format!(
+        "INSERT INTO unresolved_refs
+         (from_node_id, reference_name, reference_leaf, reference_kind, line, col, file_path)
+         VALUES {values}"
+    )
+}
 
 impl Database {
     /// The typed-receiver call refs (`Bus::again()::subscribe`, #597;
@@ -67,7 +76,7 @@ impl Database {
         Ok(())
     }
 
-    /// Inserts a batch of unresolved references using a prepared statement.
+    /// Inserts unresolved references in bounded batches within one transaction.
     pub async fn insert_unresolved_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
         crate::profile::measure_write(
             DbOp::InsertUnresolvedRefs,
@@ -91,30 +100,45 @@ impl Database {
                 operation: "insert_unresolved_refs".to_string(),
             })?;
 
-        let stmt = self.conn()
-            .prepare("INSERT INTO unresolved_refs (from_node_id,reference_name,reference_leaf,reference_kind,line,col,file_path) VALUES (?1,?2,?3,?4,?5,?6,?7)")
+        let batch_size = refs.len().min(UNRESOLVED_REF_BATCH_SIZE);
+        let stmt = self
+            .conn()
+            .prepare(&unresolved_ref_insert_sql(batch_size))
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to prepare: {e}"),
                 operation: "insert_unresolved_refs".to_string(),
             })?;
 
-        for uref in refs {
-            stmt.execute(params![
-                uref.from_node_id.as_str(),
-                uref.reference_name.as_str(),
-                simple_ref_name(&uref.reference_name),
-                uref.reference_kind.as_str(),
-                i64::from(uref.line),
-                i64::from(uref.column),
-                uref.file_path.as_str(),
-            ])
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to insert unresolved ref: {e}"),
+        for batch in refs.chunks(batch_size) {
+            let params: Vec<_> = batch
+                .iter()
+                .flat_map(|reference| {
+                    [
+                        libsql::Value::from(reference.from_node_id.as_str()),
+                        libsql::Value::from(reference.reference_name.as_str()),
+                        libsql::Value::from(simple_ref_name(&reference.reference_name)),
+                        libsql::Value::from(reference.reference_kind.as_str()),
+                        libsql::Value::Integer(i64::from(reference.line)),
+                        libsql::Value::Integer(i64::from(reference.column)),
+                        libsql::Value::from(reference.file_path.as_str()),
+                    ]
+                })
+                .collect();
+            let result = if batch.len() == batch_size {
+                let result = stmt.execute(params).await;
+                stmt.reset();
+                result.map(|_| ())
+            } else {
+                self.conn()
+                    .execute(&unresolved_ref_insert_sql(batch.len()), params)
+                    .await
+                    .map(|_| ())
+            };
+            result.map_err(|e| TokenSaveError::Database {
+                message: format!("failed to insert unresolved refs: {e}"),
                 operation: "insert_unresolved_refs".to_string(),
             })?;
-            stmt.reset();
         }
 
         tx.commit().await.map_err(|e| TokenSaveError::Database {

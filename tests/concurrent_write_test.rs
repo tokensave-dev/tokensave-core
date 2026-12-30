@@ -194,3 +194,56 @@ async fn a_failed_write_releases_the_lock() {
     assert!(error.to_string().contains("no such table"), "{error}");
     assert!(db.conn().is_autocommit(), "a transaction is still open");
 }
+
+#[tokio::test]
+async fn unresolved_reference_batches_keep_order_and_roll_back_together() {
+    let dir = tempfile::tempdir().expect("temporary graph directory");
+    let (db, _) = Database::initialize(&dir.path().join("graph.db"))
+        .await
+        .expect("initialize graph");
+    let extracted = extraction();
+    db.insert_nodes(&extracted.nodes).await.expect("seed nodes");
+    let mut reference = extracted.unresolved_refs[0].clone();
+    reference.reference_name = "Widget::helper".into();
+    reference.reference_kind = EdgeKind::Calls;
+
+    db.insert_unresolved_refs(&[]).await.expect("empty batch");
+    assert_eq!(db.count_unresolved_refs().await.expect("count"), 0);
+
+    // Two full batches plus a tail, including an intentional duplicate.
+    let mut references: Vec<_> = (0..256)
+        .map(|column| {
+            let mut reference = reference.clone();
+            reference.column = column;
+            reference
+        })
+        .collect();
+    references.push(references[0].clone());
+    db.insert_unresolved_refs(&references)
+        .await
+        .expect("insert multiple batches");
+    let read = db
+        .get_unresolved_refs_after(0, references.len() + 1)
+        .await
+        .expect("read references in insertion order");
+    assert_eq!(
+        read.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+        references
+    );
+    let (count, _) = db
+        .get_call_references_by_name("helper", 1)
+        .await
+        .expect("query indexed reference leaf");
+    assert_eq!(count, references.len());
+
+    // Fail on the tail after both full statements have succeeded.
+    references.last_mut().expect("tail reference").from_node_id = "missing node".into();
+    db.insert_unresolved_refs(&references)
+        .await
+        .expect_err("foreign key rejects the tail");
+    assert!(db.conn().is_autocommit());
+    assert_eq!(
+        db.count_unresolved_refs().await.expect("count"),
+        references.len()
+    );
+}
