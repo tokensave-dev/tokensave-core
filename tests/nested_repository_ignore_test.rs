@@ -72,6 +72,9 @@ async fn ignored_project_without_its_own_checkout_uses_the_fallback_scan() {
         ("project/**\n!docs/guide.md\n", ""),
         ("*\n!/project/\n", ""),
         ("project/**\n", "target/\n*.log\n"),
+        ("/project/*\n", ""),
+        ("**/project/**/*\n", ""),
+        ("[a-z]*/**\n", ""),
     ];
     for (rules, local_rules) in excluding {
         let outer = tempfile::tempdir().expect("outer repository");
@@ -143,6 +146,9 @@ async fn project_inside_a_nested_checkout_keeps_an_empty_scan() {
         ("workspace/**\n", "!*.toml\n"),
         ("workspace/**\n", "!/config/*.toml\n"),
         ("workspace/**\n", "*\n"),
+        ("workspace/[0-9a-z]*\n", ""),
+        ("workspace/*.*\n", ""),
+        ("workspace/**/[!K]*\n", ""),
     ];
     for (rules, local_rules) in selective {
         let outer = tempfile::tempdir().expect("outer repository");

@@ -9,9 +9,9 @@ use ignore::gitignore::{gitconfig_excludes_path, GitignoreBuilder};
 use super::ignore_scope::exclude_path;
 use super::is_checkout_root;
 
-/// Dissimilar child names. Only a rule that covers all of a directory's
-/// contents realistically matches every one of them.
-const PROBE_NAMES: [&str; 2] = ["tokensave-ignore-probe", "0"];
+/// Stands for any child of the project when matching a rule whose last segment
+/// accepts every name, so the name itself does not affect the result.
+const ANY_CHILD: &str = "child";
 
 /// Whether rules above `root` exclude everything in it, as `project/**` does,
 /// rather than only some of its files, as `*.rs` or `*` with `!*.toml` does.
@@ -99,6 +99,9 @@ fn effect(dir: &Path, line: &str, root: &Path) -> Effect {
             Effect::Other
         };
     }
+    if !accepts_every_name(line) {
+        return Effect::Other;
+    }
     let mut builder = GitignoreBuilder::new(dir);
     if builder.add_line(None, line).is_err() {
         return Effect::Other;
@@ -106,14 +109,20 @@ fn effect(dir: &Path, line: &str, root: &Path) -> Effect {
     let Ok(rule) = builder.build() else {
         return Effect::Other;
     };
-    let covers_all = PROBE_NAMES
-        .iter()
-        .all(|name| rule.matched(root.join(name), false).is_ignore());
-    if covers_all {
+    if rule.matched(root.join(ANY_CHILD), false).is_ignore() {
         Effect::ExcludesAll
     } else {
         Effect::Other
     }
+}
+
+/// Whether the last segment of `pattern` is a bare `*` or `**`. Any other glob,
+/// such as `[a-z]*`, may leave out some names. Patterns ending in a slash match
+/// only directories and never cover files.
+fn accepts_every_name(pattern: &str) -> bool {
+    let pattern = pattern.trim_end();
+    let name = pattern.rsplit_once('/').map_or(pattern, |(_, name)| name);
+    !name.is_empty() && name.bytes().all(|byte| byte == b'*')
 }
 
 /// Whether `pattern`, relative to `dir`, can match a path below `root`.
