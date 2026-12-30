@@ -588,7 +588,7 @@ impl Database {
                 "SELECT id, kind, name, qualified_name, file_path,
                     start_line, end_line, start_column, end_column,
                     docstring, signature, visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
-                 FROM nodes WHERE parent_id = ?1 ORDER BY start_line",
+                 FROM nodes WHERE parent_id = ?1 ORDER BY start_line, id",
                 params![parent_id],
             )
             .await
@@ -610,7 +610,7 @@ impl Database {
             "SELECT id, kind, name, qualified_name, file_path,
                     start_line, end_line, start_column, end_column,
                     docstring, signature, visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
-             FROM nodes WHERE parent_id IN ({placeholders}) ORDER BY file_path, start_line"
+             FROM nodes WHERE parent_id IN ({placeholders}) ORDER BY file_path, start_line, id"
         );
         let values = parent_ids
             .iter()

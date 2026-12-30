@@ -5,6 +5,15 @@ use crate::extraction::python_imports::ImportEvidence;
 use crate::profile::{DbOp, ResolvePhase};
 use crate::resolution::js_specifier::ModuleClass;
 
+// A sync writes the rows of a changed file after all the others, so rows left
+// in storage order come back differently than from a fresh index. These orders
+// are the ones a full index writes, which sorts edges by source, target, kind
+// and line. Context and graph traversals cut long edge lists short, so
+// the order decides which symbols they return.
+const OUTGOING_ORDER: &str = "ORDER BY kind, line, target";
+const INCOMING_ORDER: &str = "ORDER BY kind, source, line";
+const BULK_INCOMING_ORDER: &str = "ORDER BY target, kind, source, line";
+
 /// Deletes resolver-written edges for the JSON array of
 /// [source, line, kind, simple target name] keys, where a null name stands for
 /// every target. Probe
@@ -548,7 +557,10 @@ impl Database {
             let mut rows = self
                 .profiled_query(
                     DbOp::GetOutgoingEdges,
-                    "SELECT source, target, kind, line, resolved_by FROM edges WHERE source = ?1",
+                    &format!(
+                        "SELECT source, target, kind, line, resolved_by FROM edges \
+                         WHERE source = ?1 {OUTGOING_ORDER}"
+                    ),
                     params![source_id],
                 )
                 .await
@@ -565,7 +577,8 @@ impl Database {
                 .map(|(i, _)| format!("?{}", i + 2))
                 .collect();
             let sql = format!(
-                "SELECT source, target, kind, line, resolved_by FROM edges WHERE source = ?1 AND kind IN ({})",
+                "SELECT source, target, kind, line, resolved_by FROM edges \
+                 WHERE source = ?1 AND kind IN ({}) {OUTGOING_ORDER}",
                 placeholders.join(", ")
             );
 
@@ -603,7 +616,10 @@ impl Database {
             let mut rows = self
                 .profiled_query(
                     DbOp::GetIncomingEdges,
-                    "SELECT source, target, kind, line, resolved_by FROM edges WHERE target = ?1",
+                    &format!(
+                        "SELECT source, target, kind, line, resolved_by FROM edges \
+                         WHERE target = ?1 {INCOMING_ORDER}"
+                    ),
                     params![target_id],
                 )
                 .await
@@ -620,7 +636,8 @@ impl Database {
                 .map(|(i, _)| format!("?{}", i + 2))
                 .collect();
             let sql = format!(
-                "SELECT source, target, kind, line, resolved_by FROM edges WHERE target = ?1 AND kind IN ({})",
+                "SELECT source, target, kind, line, resolved_by FROM edges \
+                 WHERE target = ?1 AND kind IN ({}) {INCOMING_ORDER}",
                 placeholders.join(", ")
             );
 
@@ -794,7 +811,8 @@ impl Database {
 
         let sql = if kinds.is_empty() {
             format!(
-                "SELECT source, target, kind, line, resolved_by FROM edges WHERE target IN ({})",
+                "SELECT source, target, kind, line, resolved_by FROM edges WHERE target IN ({}) \
+                 {BULK_INCOMING_ORDER}",
                 target_placeholders.join(", ")
             )
         } else {
@@ -806,7 +824,7 @@ impl Database {
             }
             format!(
                 "SELECT source, target, kind, line, resolved_by FROM edges \
-                 WHERE target IN ({}) AND kind IN ({})",
+                 WHERE target IN ({}) AND kind IN ({}) {BULK_INCOMING_ORDER}",
                 target_placeholders.join(", "),
                 kind_placeholders.join(", ")
             )

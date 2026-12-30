@@ -173,9 +173,10 @@ impl Database {
         }
 
         // Ask FTS for documents containing any pair of distinct concepts. This
-        // guarantees useful co-occurrence candidates while letting LIMIT stop
-        // the index walk early; a BM25 ORDER BY would rank every matching body
-        // in a large project before applying the bound.
+        // guarantees useful co-occurrence candidates. The order decides which
+        // ones pass LIMIT, so it must not depend on when a file was last synced:
+        // bodies are written file by file, in source order within each file.
+        // A BM25 ORDER BY would cost more, as it scores every matching body.
         let fts_query = (0..prefixes.len())
             .flat_map(|left| {
                 let prefixes = &prefixes;
@@ -190,6 +191,7 @@ impl Database {
                 DbOp::SearchExecutableBodies,
                 "SELECT node_id, body FROM executable_body_fts
                  WHERE executable_body_fts MATCH ?1
+                 ORDER BY file_path, rowid
                  LIMIT ?2",
                 params![fts_query, candidate_limit as i64],
             )
@@ -337,7 +339,7 @@ impl Database {
             "AND file_path IN (SELECT value FROM json_each(?3))
              ORDER BY file_path, start_line, id"
         } else {
-            ""
+            "ORDER BY id"
         };
         let mut rows = self.profiled_query(DbOp::SearchNodes,
                 &format!("SELECT id, kind, name, qualified_name, file_path,
@@ -425,7 +427,7 @@ impl Database {
                  JOIN nodes n ON nodes_fts.rowid = n.rowid
                  WHERE nodes_fts MATCH ?1
                    AND n.kind NOT IN ('file', 'doc')
-                 ORDER BY rank
+                 ORDER BY rank, n.id
                  LIMIT ?2",
                 params![fts_query, limit as i64],
             )
@@ -466,7 +468,7 @@ impl Database {
                 ", n.file_path, n.start_line, n.id",
             )
         } else {
-            ("", "")
+            ("", ", n.id")
         };
         let mut rows = self.profiled_query(DbOp::SearchNodesFts,
                 &format!("SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path,
@@ -660,7 +662,7 @@ impl Database {
             "AND file_path IN (SELECT value FROM json_each(?))
              ORDER BY file_path, start_line, id"
         } else {
-            ""
+            "ORDER BY LOWER(name), id"
         };
         let sql = format!(
             "SELECT id, kind, name, qualified_name, file_path,
