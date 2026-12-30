@@ -159,6 +159,25 @@ impl Database {
         Ok(paths)
     }
 
+    /// Returns at most `limit` indexed paths, in path order.
+    ///
+    /// Includes both parsed source and path-tracked artifacts.
+    pub async fn sample_indexed_paths(&self, limit: usize) -> Result<Vec<String>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT path FROM files ORDER BY path LIMIT ?1",
+                params![limit],
+            )
+            .await?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next().await? {
+            paths.push(row.get(0)?);
+        }
+        Ok(paths)
+    }
+
     /// Returns all file records.
     pub async fn get_all_files(&self) -> Result<Vec<FileRecord>> {
         let mut rows = self
