@@ -300,7 +300,11 @@ impl Database {
         Ok((database, migrated))
     }
 
-    /// Opens a current, checkpointed database without changing it.
+    /// Opens a compatible database for queries without changing the main file.
+    ///
+    /// SQLite can use or create WAL and shared-memory sidecars to read the
+    /// live graph. The sidecars must be readable if they exist. If they must
+    /// be created, the process needs write access to the database directory.
     pub async fn open_read_only(db_path: &Path) -> Result<Self> {
         connect_with_retry("open_read_only", || Self::try_open_read_only(db_path)).await
     }

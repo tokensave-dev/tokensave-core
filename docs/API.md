@@ -58,7 +58,7 @@ async fn main() -> tokensave_core::errors::Result<()> {
 
 | Item | Purpose |
 |---|---|
-| `tokensave::TokenSave::{init, init_with_cpu_usage, open, open_read_only}` | Create or open the engine for one project (runs the DB compatibility preflight and migrations). |
+| `tokensave::TokenSave::{init, init_with_cpu_usage, open, open_read_only}` | Create or open the engine for one project. Read-only opens require a compatible schema, and writable opens can run migrations. |
 | `TokenSave::{index_all, index_all_with_progress, sync}` | Full and incremental indexing. Writers serialize on a cross-process sync lock. `IndexResult::partly_indexed` and `SyncResult::partly_indexed` list, as `(path, reason)`, the files read in this run that miss a declaration the parser could not read. They are not stored: a sync does not repeat unchanged files. The debug log has one warning per run with their number. |
 | `TokenSave::tracked_file_skip_report` | Read-only coverage diagnostics for existing Git-tracked files missing from the current checkout's index. |
 | `TokenSave::{search, get_node, get_callers, get_callees, get_impact_radius, get_stats, build_context, build_module_import_graph}` | Queries. All take `&self`; share one handle across concurrent requests. |
@@ -112,6 +112,16 @@ host and keep them out of scope keys, cursor values, and page tokens.
 Hosts can enable remote mutations through the optional `IssueWriter` contract
 after authorizing writes. Archive sync only calls the read provider. The next
 import can bring the authoritative remote issue into the archive.
+
+## Read-only graph access
+
+Hosts can use `TokenSave::open_read_only` for selected status and graph
+queries. It leaves project configuration, branch metadata, and the main
+database file untouched. SQLite coordinates access to the live graph through
+its `-wal` and `-shm` sidecars. A read-only connection can create these files
+or update shared-memory state. The sidecars must already exist and be readable,
+or the process needs write access to the database directory so SQLite can
+create them. See [SQLite's WAL documentation](https://sqlite.org/wal.html#read_only_databases).
 
 ## Checkout index lifecycle
 

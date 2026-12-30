@@ -676,7 +676,9 @@ impl TokenSave {
         )
     }
 
-    /// Opens an initialized project database without mutating it.
+    /// Opens an initialized project's graph without changing graph data.
+    ///
+    /// SQLite can create or use WAL sidecars. See [`Database::open_read_only`].
     pub async fn open_read_only(project_root: &Path, branch_name: Option<&str>) -> Result<Self> {
         let tokensave_dir = get_tokensave_dir(project_root);
         if !tokensave_dir.join("config.json").is_file() {
