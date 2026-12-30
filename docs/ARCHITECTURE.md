@@ -60,7 +60,7 @@ modules. They were cut as follows:
 | Engine facade | `tokensave` (`TokenSave`: init/open, index, sync, search, graph queries, rename, watch planning, branch runtime) |
 | Parsing | `extraction` (50+ language extractors, feature-gated), `extraction_worker` (subprocess pool), `language_detection`, `project_manifest`, `go_import` |
 | Resolution | `resolution` (cross-file references, frameworks) |
-| Storage | `db` (libSQL connection, migrations, compatibility preflight, queries), `db_integrity`, `integrity`, `verify` |
+| Storage | `db` (libSQL connection, migrations, compatibility preflight, queries), `db_integrity`, `integrity`, `verify`, `issues` (local `issues.db` archive and tracker provider contracts) |
 | Graph and context | `graph` (traversal, SCC/cycles, health, queries), `context` (builder, ranking, formatting), `redundancy`, `blame_engine`, `edge_audit`, `quality_diff`, `derive_table` |
 | Sync | `sync` (hashing, stale/new/removed detection), `cancel` |
 | Configuration and state | `config` (project config, state dir layout), `user_config` (machine settings), `state_dir`, `docs`, `branch`, `branch_meta`, `worktree` |

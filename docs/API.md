@@ -73,7 +73,7 @@ async fn main() -> tokensave_core::errors::Result<()> {
 | `host::{set_version, version, is_beta, home_dir, bump_kind, is_newer_version}` | Host identity and version policy. |
 | `profile::{Profiler, set_flush_hook, ...}` | Opt-in profiling; the engine never touches the network. |
 | `cancel` | Process-wide cancellation flag polled by long operations. |
-| `errors::{TokenSaveError, Result}` | Engine errors. |
+| `errors::{TokenSaveError, Result}` | Error type for every fallible engine call. |
 | `search_fallback::SearchFallback` | Agent-independent native-search fallback policy for hooks, the MCP server and plugins: one-shot per-query grants, bounded retries, circuit breaker with automatic recovery (#1258). See below. |
 
 Everything else is public because the CLI's MCP layer uses it, not because it
