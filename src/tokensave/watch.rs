@@ -27,6 +27,7 @@ pub struct WatchIgnore {
     listings: HashMap<PathBuf, HashSet<PathBuf>>,
     tracked_listings: HashMap<PathBuf, HashSet<PathBuf>>,
     pub(super) git_indexes: GitIndexes,
+    repository: Option<(PathBuf, bool)>,
     kqueue: Option<IgnoreScope>,
 }
 
@@ -42,13 +43,50 @@ impl WatchIgnore {
         self.kqueue.as_ref().is_some_and(|scope| scope.exhausted)
     }
 
-    fn allows(&mut self, path: &Path, is_dir: bool) -> bool {
+    fn allows(&mut self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        if self
+            .repository
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != root)
+        {
+            self.repository = Some((root.to_path_buf(), has_git_ignore_boundary(root)));
+            self.listings.clear();
+        }
+        let in_repository = self
+            .repository
+            .as_ref()
+            .is_some_and(|(_, in_repo)| *in_repo);
         if let Some(scope) = &mut self.kqueue {
-            scope.allows(path, is_dir)
+            scope.allows(path, is_dir, in_repository)
         } else {
-            passes_gitignore(path, &mut self.listings, false)
+            passes_gitignore(path, &mut self.listings, in_repository)
         }
     }
+}
+
+/// Mirrors the Git/Jujutsu markers recognized by the ignore walker. A `.git`
+/// file supplies the boundary for linked worktrees and submodules.
+pub(super) fn has_git_ignore_boundary(root: &Path) -> bool {
+    root.ancestors()
+        .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+}
+
+pub(super) fn configure_gitignore(
+    builder: &mut ignore::WalkBuilder,
+    enabled: bool,
+    in_repository: bool,
+) -> &mut ignore::WalkBuilder {
+    builder
+        .git_ignore(enabled)
+        .git_global(enabled)
+        .git_exclude(enabled)
+        .ignore(enabled)
+        .parents(enabled);
+    // Custom ignore filenames cross Git repository boundaries.
+    if enabled && !in_repository {
+        builder.add_custom_ignore_filename(".gitignore");
+    }
+    builder
 }
 
 /// What a debounced batch of changed paths asks of the index.
@@ -121,19 +159,10 @@ fn passes_gitignore(
     };
     let entries = cache.entry(parent.to_path_buf()).or_insert_with(|| {
         let mut builder = ignore::WalkBuilder::new(parent);
-        builder
+        configure_gitignore(&mut builder, true, in_repository)
             .max_depth(Some(1))
             .follow_links(true)
             .hidden(false)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true);
-        // The custom filename also reads rules above Git repository boundaries.
-        // Recovered paths belong to a Git index, so use Git's normal boundary.
-        if !in_repository {
-            builder.add_custom_ignore_filename(".gitignore");
-        }
-        builder
             .build()
             .filter_map(std::result::Result::ok)
             .filter(|entry| entry.depth() == 1)
@@ -206,7 +235,7 @@ impl TokenSave {
             if !prune.keeps(&abs, depth + 1, is_symlink) {
                 return false;
             }
-            if self.config.git_ignore && !gitignore_cache.allows(&abs, true) {
+            if self.config.git_ignore && !gitignore_cache.allows(&self.project_root, &abs, true) {
                 return false;
             }
         }
@@ -225,7 +254,7 @@ impl TokenSave {
         gitignore_cache: &mut WatchIgnore,
     ) -> bool {
         self.ignore_admits_file(rel, abs, |path, is_dir| {
-            gitignore_cache.allows(path, is_dir)
+            gitignore_cache.allows(&self.project_root, path, is_dir)
         })
     }
 
@@ -305,7 +334,7 @@ impl TokenSave {
                     return false;
                 }
             }
-            if self.config.git_ignore && !gitignore_cache.allows(abs, false) {
+            if self.config.git_ignore && !gitignore_cache.allows(&self.project_root, abs, false) {
                 return false;
             }
         }
@@ -358,19 +387,14 @@ impl TokenSave {
             self.watch_ancestors_in_scope(&rel, true, gitignore_cache)
         };
         let prune = ScanDirPrune::new(self);
-        let git_ignore = self.config.git_ignore;
         let mut builder = ignore::WalkBuilder::new(start);
-        builder
-            .follow_links(true)
-            .hidden(false)
-            .git_ignore(git_ignore)
-            .git_global(git_ignore)
-            .git_exclude(git_ignore)
-            .ignore(git_ignore)
-            .parents(git_ignore);
-        if git_ignore {
-            builder.add_custom_ignore_filename(".gitignore");
-        }
+        configure_gitignore(
+            &mut builder,
+            self.config.git_ignore,
+            has_git_ignore_boundary(&self.project_root),
+        )
+        .follow_links(true)
+        .hidden(false);
         let root = self.project_root.clone();
         builder.filter_entry(move |e| {
             if !e.file_type().is_some_and(|ft| ft.is_dir()) {
@@ -701,8 +725,12 @@ mod tests {
         use std::fs;
 
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path();
-        assert!(gix::init(root).is_ok());
+        let outer = tmp.path();
+        assert!(gix::init(outer).is_ok());
+        fs::write(outer.join(".gitignore"), "*\n")?;
+        let root = outer.join("nested");
+        fs::create_dir(&root)?;
+        assert!(gix::init(&root).is_ok());
         let src = root.join("src");
         let blocked = src.join("blocked");
         fs::create_dir_all(&blocked)?;
@@ -731,11 +759,11 @@ mod tests {
         let mut kqueue = WatchIgnore::kqueue();
         for (name, allowed) in fixtures {
             let path = src.join(name);
-            assert_eq!(ordinary.allows(&path, false), allowed, "{name}");
-            assert_eq!(kqueue.allows(&path, false), allowed, "{name}");
+            assert_eq!(ordinary.allows(&root, &path, false), allowed, "{name}");
+            assert_eq!(kqueue.allows(&root, &path, false), allowed, "{name}");
         }
-        assert!(!ordinary.allows(&blocked, true));
-        assert!(!kqueue.allows(&blocked, true));
+        assert!(!ordinary.allows(&root, &blocked, true));
+        assert!(!kqueue.allows(&root, &blocked, true));
         Ok(())
     }
 

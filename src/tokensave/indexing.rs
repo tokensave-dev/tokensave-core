@@ -2987,11 +2987,11 @@ impl TokenSave {
         skipped_exts: &mut HashMap<String, usize>,
     ) -> Vec<String> {
         if self.config.git_ignore {
-            let files = self.scan_files_with_gitignore(supported_exts, skipped_exts);
-            if files.is_empty() {
-                // The project directory may be gitignored by a parent repo,
-                // causing the ignore-aware walker to skip everything. Fall
-                // back to plain walkdir if source files clearly exist.
+            let in_repository = super::watch::has_git_ignore_boundary(&self.project_root);
+            let files = self.scan_files_with_gitignore(supported_exts, skipped_exts, in_repository);
+            if files.is_empty() && !in_repository {
+                // Standalone projects can inherit ignore rules from above the
+                // project root. Retain the fallback for those projects.
                 let canonical_root = self.project_root.canonicalize().ok();
                 let has_source = WalkDir::new(&self.project_root)
                     .follow_links(true)
@@ -3251,20 +3251,19 @@ impl TokenSave {
     /// Walk using the `ignore` crate, which respects `.gitignore` rules,
     /// `.git/info/exclude`, and the user's global gitignore.
     ///
-    /// `git_ignore(true)` alone only reads nested `.gitignore` files when a
-    /// `.git` directory is reachable from the walk root (it relies on git repo
-    /// discovery). `add_custom_ignore_filename(".gitignore")` makes the crate
-    /// additionally treat every `.gitignore` it encounters as a standalone
-    /// ignore file, ensuring nested rules are applied even outside a git repo.
+    /// Standalone projects read `.gitignore` as a custom ignore file.
+    /// Git projects use the walker's repository-aware rules so an enclosing
+    /// repository cannot supply `.gitignore` rules for a nested checkout.
     ///
     /// The crate's built-in hidden filter is disabled and hidden entries are
     /// filtered manually instead (directories pruned in `filter_entry`, files
     /// skipped in the walk loop), so that include globs, manifest entries,
     /// and the dependency lockfile basename can admit specific dot-paths.
-    pub(crate) fn scan_files_with_gitignore(
+    fn scan_files_with_gitignore(
         &self,
         supported_exts: &[&str],
         skipped_exts: &mut HashMap<String, usize>,
+        in_repository: bool,
     ) -> Vec<String> {
         let manifest = self.manifest();
         // Manifest entries behave like include globs for hidden-path
@@ -3284,13 +3283,10 @@ impl TokenSave {
         // `scan_files_walkdir` and applies equally to `--skip-folder`, which
         // feeds the same exclude list.
         let prune = ScanDirPrune::new(self);
-        let walker = ignore::WalkBuilder::new(&self.project_root)
+        let mut builder = ignore::WalkBuilder::new(&self.project_root);
+        let walker = super::watch::configure_gitignore(&mut builder, true, in_repository)
             .follow_links(true)
             .hidden(false) // hidden entries are filtered manually below
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .add_custom_ignore_filename(".gitignore")
             .filter_entry(move |e| {
                 // Only prune directories; files are filtered later by accept_file.
                 if e.file_type().is_some_and(|ft| ft.is_dir()) {

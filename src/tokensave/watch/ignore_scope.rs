@@ -36,7 +36,7 @@ struct Rules {
 }
 
 impl IgnoreScope {
-    pub(super) fn allows(&mut self, path: &Path, is_dir: bool) -> bool {
+    pub(super) fn allows(&mut self, path: &Path, is_dir: bool, in_repository: bool) -> bool {
         let Some((parent, name)) = path.parent().zip(path.file_name()) else {
             return false;
         };
@@ -48,6 +48,7 @@ impl IgnoreScope {
         };
         let canonical_path = canonical_parent.join(name);
         let ancestors = canonical_parent.ancestors().skip(1);
+        let mut gitignore = None;
         let mut ignore = None;
         let mut exclude = None;
         let mut repository = false;
@@ -57,8 +58,12 @@ impl IgnoreScope {
             let Some(rules) = self.rules(dir) else {
                 return false;
             };
-            // The scan treats .gitignore as a custom ignore file, ahead of .ignore.
-            if let Some(allowed) = decision(&rules.gitignore, candidate, is_dir) {
+            if in_repository {
+                if !repository && gitignore.is_none() {
+                    gitignore = decision(&rules.gitignore, candidate, is_dir);
+                }
+            } else if let Some(allowed) = decision(&rules.gitignore, candidate, is_dir) {
+                // Outside Git, the walker treats .gitignore as a custom ignore file.
                 return allowed;
             }
             ignore = ignore.or_else(|| decision(&rules.ignore, candidate, is_dir));
@@ -67,7 +72,7 @@ impl IgnoreScope {
                 repository = rules.repository;
             }
         }
-        if let Some(allowed) = ignore.or(exclude.filter(|_| repository)) {
+        if let Some(allowed) = ignore.or(gitignore).or(exclude.filter(|_| repository)) {
             return allowed;
         }
         !repository
@@ -197,16 +202,16 @@ mod tests {
         fs::write(child.join(".gitignore"), b"!keep.rs\nkeep.rs\n")?;
 
         let mut scope = IgnoreScope::default();
-        assert!(scope.allows(&root.join("keep.rs"), false));
+        assert!(scope.allows(&root.join("keep.rs"), false, false));
         assert!(!scope.exhausted);
-        assert!(scope.allows(&root.join("keep.rs"), false));
-        assert!(!scope.allows(&child.join("keep.rs"), false));
+        assert!(scope.allows(&root.join("keep.rs"), false, false));
+        assert!(!scope.allows(&child.join("keep.rs"), false, false));
         assert!(
             scope.exhausted,
             "the next rule file exceeds the shared budget"
         );
-        assert!(!scope.allows(&child.join("keep.rs"), false));
-        assert!(scope.allows(&root.join("keep.rs"), false));
+        assert!(!scope.allows(&child.join("keep.rs"), false, false));
+        assert!(scope.allows(&root.join("keep.rs"), false, false));
         Ok(())
     }
 
