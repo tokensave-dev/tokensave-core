@@ -226,8 +226,6 @@ Submit each GitHub pull request review using an authorized session for the
 requester's GitHub account. Before submission, verify that GitHub reports the
 requester's login for the credentials that will submit the review. With GitHub
 CLI, check `gh api user --jq .login` using the same credentials and host.
-For example, a review requested by `atontini` must appear on GitHub as a
-review from `atontini`.
 
 If the requester's login is unknown or an authorized session for that account
 is unavailable, provide the review findings privately to the requester and
