@@ -214,7 +214,7 @@ fn join_index(dir: &str, suffix: &str) -> String {
 
 /// Joins `relative` onto `base_dir` and collapses `.` / `..` segments.
 /// `None` when the result would climb above the project root.
-fn normalize_join(base_dir: &str, relative: &str) -> Option<String> {
+pub(crate) fn normalize_join(base_dir: &str, relative: &str) -> Option<String> {
     let mut segments: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
     for segment in relative.split('/') {
         match segment {

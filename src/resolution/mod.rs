@@ -22,3 +22,6 @@ pub use variants::{
     emit_variant_edges, propagate_variant_edges, variant_groups_from_candidates,
     CALLABLE_KIND_NAMES,
 };
+
+/// An exact Smarty template path, never a symbol or JS module specifier.
+pub(crate) const SMARTY_FILE: &str = "smarty:file:";
