@@ -106,6 +106,19 @@ async fn calls_in_the_arguments_of_a_macro_keep_their_links() {
     );
 }
 
+#[tokio::test]
+async fn optimize_attribute_keeps_the_function_and_its_call() {
+    let source = "fn size() {}\n\
+                  fn helper() {}\n\
+                  #[optimize(size)]\n\
+                  pub fn f() { helper(); }\n";
+    let (_dir, ts) = indexed(&[("src/lib.rs", source)]).await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["src/lib.rs::f -> src/lib.rs::helper"])
+    );
+}
+
 /// A `#[proc_macro]` function has the name of the macro that it implements.
 #[tokio::test]
 async fn a_macro_call_reaches_the_function_that_implements_the_macro() {

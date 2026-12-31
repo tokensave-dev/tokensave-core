@@ -253,7 +253,11 @@ impl SeriesSnapshot {
     }
 
     pub fn mean_us(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum_us as f64 / self.count as f64)
+        if self.count > 0 {
+            Some(self.sum_us as f64 / self.count as f64)
+        } else {
+            None
+        }
     }
 
     pub fn quantile(&self, q: f64) -> Option<Quantile> {

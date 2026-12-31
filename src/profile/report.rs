@@ -107,7 +107,11 @@ impl Row {
             slow: s.slow,
             rows_returned: s.rows_returned,
             rows_affected: s.rows_affected,
-            db_share: (invocation && s.sum_us > 0).then(|| s.db_us as f64 / s.sum_us as f64),
+            db_share: if invocation && s.sum_us > 0 {
+                Some(s.db_us as f64 / s.sum_us as f64)
+            } else {
+                None
+            },
             median_db_ops_per_call: if invocation {
                 s.db_ops_per_call
                     .quantile(0.5, u64::MAX)
