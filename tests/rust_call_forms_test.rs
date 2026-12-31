@@ -48,6 +48,45 @@ const SAME_NAMES: &str = "pub fn panic() {}\npub fn log_it() {}\n\
     pub struct Text;\nimpl Text { pub fn matches(&self) {} }\n";
 
 #[tokio::test]
+async fn rust_1_101_source_preserves_call_edges() {
+    // Keep the 1.101 features in indexed source so this test can run on the MSRV.
+    let (_dir, ts) = indexed(&[(
+        "src/lib.rs",
+        r#"
+#[optimize(speed)]
+pub extern "C" fn negate(value: i32) -> i32 {
+    -value
+}
+
+pub fn apply(callback: impl Fn(i32) -> i32, value: i32) -> i32 {
+    callback(value)
+}
+
+pub fn run() -> i32 {
+    let value = Default::default();
+    let signed = -value;
+    let _: i32 = value;
+    apply(negate, signed)
+}
+"#,
+    )])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("indexed Rust functions");
+    for name in ["src/lib.rs::negate", "src/lib.rs::apply", "src/lib.rs::run"] {
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.qualified_name == name && node.kind == NodeKind::Function),
+            "missing function {name}"
+        );
+    }
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["src/lib.rs::run -> src/lib.rs::apply"])
+    );
+}
+
+#[tokio::test]
 async fn a_macro_call_does_not_reach_a_function_or_a_method() {
     let (_dir, ts) = indexed(&[
         ("src/names.rs", SAME_NAMES),
