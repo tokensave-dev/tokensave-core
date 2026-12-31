@@ -198,21 +198,80 @@ impl Database {
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<(i64, UnresolvedRef)>> {
+        self.read_unresolved_reference_page(
+            "SELECT id, from_node_id, reference_name, reference_kind, line, col, file_path
+             FROM unresolved_refs WHERE id > ?1 ORDER BY id LIMIT ?2",
+            params![after_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+        )
+        .await
+    }
+
+    /// Candidate paths are read from the covering file-path index without
+    /// materializing reference rows or relying on a parallel file inventory.
+    pub(crate) async fn unresolved_reference_paths(&self) -> Result<Vec<String>> {
         let mut rows = self
             .conn()
-            .query(
-                "SELECT id, from_node_id, reference_name, reference_kind, line, col, file_path
-                 FROM unresolved_refs
-                 WHERE id > ?1
-                 ORDER BY id
-                 LIMIT ?2",
-                params![after_id, i64::try_from(limit).unwrap_or(i64::MAX)],
-            )
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to page unresolved refs: {e}"),
-                operation: "get_unresolved_refs_after".to_string(),
-            })?;
+            .query("SELECT DISTINCT file_path FROM unresolved_refs", ())
+            .await?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next().await? {
+            paths.push(row.get(0)?);
+        }
+        Ok(paths)
+    }
+
+    /// Read a conservative candidate superset for incremental invalidation.
+    /// Each arm can use the existing file, full-name, or leaf index. UNION
+    /// deduplicates ids before paging and keeps the original insertion order.
+    ///
+    /// `names_json` holds `TouchedSet::reference_keys`, which cover plain
+    /// constructor calls. Only constructor spellings with type arguments or
+    /// inner whitespace need the pattern arm: their leaf is not the type name.
+    pub(crate) async fn get_affected_unresolved_refs_after(
+        &self,
+        after_id: i64,
+        limit: usize,
+        files_json: &str,
+        names_json: &str,
+    ) -> Result<Vec<(i64, UnresolvedRef)>> {
+        self.read_unresolved_reference_page(
+            "WITH candidates(id) AS (
+                 SELECT id FROM unresolved_refs
+                 WHERE file_path IN (SELECT value FROM json_each(?3)) AND id > ?1
+                 UNION
+                 SELECT id FROM unresolved_refs
+                 WHERE reference_name IN (SELECT value FROM json_each(?4)) AND id > ?1
+                 UNION
+                 SELECT id FROM unresolved_refs
+                 WHERE reference_leaf IN (SELECT value FROM json_each(?4)) AND id > ?1
+                 UNION
+                 SELECT id FROM unresolved_refs
+                 WHERE reference_name GLOB 'new *[<\t\n\r ]*' AND id > ?1
+                 UNION
+                 SELECT id FROM unresolved_refs
+                 WHERE reference_name GLOB '<py-import:*' AND id > ?1
+                 ORDER BY id LIMIT ?2
+             )
+             SELECT r.id, r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col, r.file_path
+             FROM candidates c JOIN unresolved_refs r ON r.id = c.id ORDER BY r.id",
+            params![after_id, i64::try_from(limit).unwrap_or(i64::MAX), files_json, names_json],
+        )
+        .await
+    }
+
+    async fn read_unresolved_reference_page(
+        &self,
+        sql: &str,
+        params: impl libsql::params::IntoParams,
+    ) -> Result<Vec<(i64, UnresolvedRef)>> {
+        let mut rows =
+            self.conn()
+                .query(sql, params)
+                .await
+                .map_err(|e| TokenSaveError::Database {
+                    message: format!("failed to page unresolved refs: {e}"),
+                    operation: "get_unresolved_refs_after".to_string(),
+                })?;
 
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
