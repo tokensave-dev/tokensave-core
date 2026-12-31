@@ -102,7 +102,7 @@ pub(super) fn is_git_tracked_file(
         let dir = project_root.join(&rel[..end]);
         // Git leaves the pointer file behind when it checks out a branch that
         // tracks the same files itself, so the enclosing index decides.
-        if !is_submodule_checkout(&dir)
+        if !is_submodule_checkout(&dir, config)
             || indexes.is_gitlink(&checkout, &rel[start..end], in_submodule) != Some(true)
         {
             continue;
@@ -148,7 +148,9 @@ impl Listing<'_> {
     }
 
     fn submodule_entries(&mut self, dir: &Path) -> Option<Vec<IndexEntry>> {
-        if !is_submodule_checkout(dir) || !self.visited.insert(dir.canonicalize().ok()?) {
+        if !is_submodule_checkout(dir, self.config)
+            || !self.visited.insert(dir.canonicalize().ok()?)
+        {
             return None;
         }
         index_entries(dir, true)
@@ -157,10 +159,10 @@ impl Listing<'_> {
 
 /// Whether `dir` is a checkout that the parent scan enters. Without this
 /// check, Git would answer for the parent in a folder that is not checked out.
-fn is_submodule_checkout(dir: &Path) -> bool {
+fn is_submodule_checkout(dir: &Path, config: &TokenSaveConfig) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir())
         && dir.join(".git").is_file()
-        && !crate::config::is_nested_checkout_root(dir)
+        && !crate::config::is_nested_checkout_root(dir, config.exclude_submodules)
 }
 
 /// The entries of the Git index at `checkout`.

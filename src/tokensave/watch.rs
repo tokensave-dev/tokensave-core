@@ -280,7 +280,10 @@ impl TokenSave {
         }
         let force_included = crate::config::is_force_included(rel, &self.config);
         if force_included {
-            // A force-included file skips ignore rules but not exclude globs.
+            // Force inclusion skips ignore rules, not checkout boundaries.
+            if self.config.exclude_submodules && self.is_below_nested_checkout(rel) {
+                return false;
+            }
             let parent = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
             let mut prefix = String::new();
             for part in parent.split('/').filter(|p| !p.is_empty()) {
