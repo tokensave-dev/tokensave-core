@@ -151,6 +151,7 @@ pub use java_extractor::JavaExtractor;
 pub(crate) use java_extractor::JAVA_LOCAL_CALL_REF_PREFIX;
 pub use kotlin_extractor::KotlinExtractor;
 pub use python_extractor::PythonExtractor;
+pub(crate) use rust_extractor::use_bindings;
 #[cfg(feature = "lang-rattle")]
 pub use rust_extractor::RattleExtractor;
 pub use rust_extractor::RustExtractor;

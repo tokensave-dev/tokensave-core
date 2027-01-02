@@ -14,9 +14,9 @@ const DB: &str = "pub enum Val {\n    Text(String),\n}\n\n\
     impl From<&str> for Val {\n    fn from(value: &str) -> Self {\n        \
     Val::Text(value.to_string())\n    }\n}\n\n\
     impl From<String> for Val {\n    fn from(value: String) -> Self {\n        \
-    Val::Text(value)\n    }\n}\n";
+    Val::Text(value)\n    }\n}\nimpl Val { pub fn empty() -> Self { todo!() } }\n";
 const RUN: &str =
-    "use crate::db::Val;\n\npub fn run_one() -> Val {\n    Val::from(\"literal\")\n}\n";
+    "use crate::db::Val;\n\npub fn run_one() -> Val {\n    let _ = Val::empty();\n    Val::from(\"literal\")\n}\n";
 
 fn write(root: &Path, name: &str, content: &str) {
     let path = root.join(name);
@@ -77,22 +77,33 @@ async fn reversed_node_order_resolves_to_the_same_target() {
     let refs = ts.db().get_unresolved_refs().await.expect("references");
 
     let targets = |nodes: &[_]| {
-        let mut found: Vec<_> = ReferenceResolver::from_nodes(nodes)
-            .resolve_all(&refs)
+        let result = ReferenceResolver::from_nodes(nodes).resolve_all(&refs);
+        // The resolver has no argument type evidence to choose between the
+        // two From impls. Their candidate IDs must also be order independent.
+        let tie = result
+            .ambiguous
+            .iter()
+            .find(|call| call.reference_name.ends_with("Val::from"))
+            .expect("two From impls");
+        assert_eq!(tie.candidate_node_ids.len(), 2);
+        let mut found: Vec<_> = result
             .resolved
             .into_iter()
             .map(|r| (r.original.reference_name, r.original.line, r.target_node_id))
             .collect();
         found.sort();
-        found
+        (found, tie.candidate_node_ids.clone())
     };
     let forward = targets(&nodes);
     assert!(
-        forward.iter().any(|(name, _, _)| name == "Val::from"),
+        forward
+            .0
+            .iter()
+            .any(|(name, _, _)| name.ends_with("Val::empty")),
         "{forward:?}"
     );
     assert!(
-        forward.iter().any(|(name, _, _)| name == "client.Fetch"),
+        forward.0.iter().any(|(name, _, _)| name == "client.Fetch"),
         "{forward:?}"
     );
     assert_eq!(forward, targets(&reversed));
@@ -107,8 +118,14 @@ async fn undoing_edits_restores_the_fresh_call_targets() {
     let ts = TokenSave::init(dir.path()).await.expect("init");
     ts.index_all().await.expect("index");
     let fresh = calls(&ts).await;
+    let ties = ts.db().get_ambiguous_calls(None, 10).await.expect("ties");
+    assert_eq!(ties.len(), 1);
+    assert_eq!(ties[0].candidate_node_ids.len(), 2);
+    assert!(!fresh.iter().any(|call| call.contains("Val::from@")));
     assert!(
-        fresh.iter().any(|call| call.contains("run_one -> ")),
+        fresh
+            .iter()
+            .any(|call| call.contains("run_one -> src/db.rs::Val::empty@")),
         "{fresh:?}"
     );
 
@@ -122,6 +139,13 @@ async fn undoing_edits_restores_the_fresh_call_targets() {
         write(dir.path(), "src/db.rs", DB);
         ts.sync().await.expect("sync undo");
         assert_eq!(calls(&ts).await, fresh);
+        let restored = ts
+            .db()
+            .get_ambiguous_calls(None, 10)
+            .await
+            .expect("restored ties");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].candidate_node_ids, ties[0].candidate_node_ids);
     }
 }
 

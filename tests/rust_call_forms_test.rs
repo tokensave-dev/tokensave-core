@@ -248,8 +248,8 @@ async fn a_call_on_a_receiver_reaches_only_methods() {
         "use other::Other;\npub fn go(x: Other) {\n    x.measure();\n    x.every();\n    x.items.shrink();\n    \
         assert!(x.list().every(1), \"{}\", x.measure());\n}\n\
         pub fn unknown(x: Unknown) { x.measure(); }\n\
-        pub fn method(x: Other) { x.grow(); }\n\
-        pub fn in_macro(x: Other) { assert!(x.grow()); }\n\
+        pub fn method(x: Flags) { x.grow(); }\n\
+        pub fn in_macro(x: Flags) { assert!(x.grow()); }\n\
         pub fn plain() { measure(); Flags::every(); assert!(shrink()); }\n";
     let expected = edges(&[
         "src/lib.rs::method -> src/names.rs::Flags::grow",

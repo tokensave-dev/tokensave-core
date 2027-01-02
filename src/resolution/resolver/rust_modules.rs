@@ -5,7 +5,10 @@
 //! without this step their calls bind to the test.
 
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
-use super::{simple_ref_name, Reachability, ResolvedBy, ResolvedRef, EXACT_MATCH};
+use super::{
+    simple_ref_name, Reachability, ResolvedBy, ResolvedRef, SCORED_MATCH_CONFIDENCE,
+    SIMPLE_NAME_MATCH,
+};
 use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
 use crate::extraction::rust_calls::{self, CallForm};
 use crate::resolution::rust_crates::NAMED_PARTS;
@@ -35,6 +38,8 @@ const PROC_MACRO_ATTRIBUTE: &str = "proc_macro";
 /// too many only leaves a candidate in place.
 #[derive(Default)]
 pub(super) struct RustImports<'a> {
+    reexports: HashMap<String, Vec<(&'a str, String)>>,
+    methods: HashMap<&'a str, HashMap<&'a str, Vec<&'a Node>>>,
     by_file: HashMap<&'a str, HashSet<&'a str>>,
     /// Every name that some `use ... as name` in the project introduces.
     aliases: HashSet<&'a str>,
@@ -110,17 +115,39 @@ fn has_receiver(uref: &UnresolvedRef) -> bool {
     let name = uref.reference_name.as_str();
     uref.reference_kind == EdgeKind::Calls
         && lang_from_path(&uref.file_path) == "rust"
-        && (matches!(rust_calls::decode(name), Some(CallForm::Method(_)))
+        && (rust_calls::typed_path(name).is_some()
+            || matches!(rust_calls::decode(name), Some(CallForm::Method(_)))
             || (name.contains('.') && !name.contains("::")))
 }
 
 impl<'a> RustImports<'a> {
     pub(super) fn insert(&mut self, node: &'a Node) {
+        if node.kind == NodeKind::Method && lang_from_path(&node.file_path) == "rust" {
+            if let Some((parent, _)) = node.qualified_name.rsplit_once("::") {
+                let plain = parent.split('<').next().unwrap_or(parent);
+                if let Some(owner) = plain.rsplit("::").next() {
+                    self.methods
+                        .entry(owner)
+                        .or_default()
+                        .entry(&node.name)
+                        .or_default()
+                        .push(node);
+                }
+            }
+        }
         if node.kind == NodeKind::AnnotationUsage && node.name == PROC_MACRO_ATTRIBUTE {
             self.proc_macros
                 .insert((node.file_path.as_str(), node.start_line));
         }
         if node.kind == NodeKind::Use && lang_from_path(&node.file_path) == "rust" {
+            if let Some(tree) = node.name.strip_prefix("pub use ") {
+                for (name, path) in crate::extraction::use_bindings(tree) {
+                    self.reexports
+                        .entry(name)
+                        .or_default()
+                        .push((&node.file_path, path));
+                }
+            }
             self.by_file
                 .entry(node.file_path.as_str())
                 .or_default()
@@ -324,7 +351,14 @@ impl<'a> ReferenceResolver<'a> {
         uref: &UnresolvedRef,
         name: &str,
     ) -> Option<ResolvedRef> {
-        self.try_exact_name_match_simple(uref, name, Reachability::Unrestricted, EXACT_MATCH)
+        let mut result = self.try_exact_name_match_simple(
+            uref,
+            name,
+            Reachability::Unrestricted,
+            SIMPLE_NAME_MATCH,
+        )?;
+        result.confidence = result.confidence.min(SCORED_MATCH_CONFIDENCE);
+        Some(result)
     }
 
     /// Whether `uref` shows that `node` is from the crate `part`.
@@ -335,6 +369,214 @@ impl<'a> ReferenceResolver<'a> {
             || self
                 .rust_imports
                 .imports_from_part(&uref.file_path, part, node)
+    }
+
+    /// Match the module chain, including inline modules nested in a file.
+    /// The common unqualified case never constructs a path.
+    fn matches_module(&self, uref: &UnresolvedRef, module: &str, node: &Node, owner: &str) -> bool {
+        if NAMED_PARTS.contains(&module) {
+            return self
+                .rust_crates
+                .part_to_name(&uref.file_path, &node.file_path)
+                == Some(module);
+        }
+        let modules = |file: &str, inline: Option<&Node>| {
+            let path = file.strip_suffix(".rs").unwrap_or(file);
+            let path = path.rsplit_once("/src/").map_or_else(
+                || path.strip_prefix("src/").unwrap_or(path),
+                |(_, tail)| tail,
+            );
+            let mut names: Vec<_> = path.split('/').map(str::to_string).collect();
+            if names
+                .last()
+                .is_some_and(|stem| matches!(stem.as_str(), "lib" | "main" | "mod"))
+            {
+                names.pop();
+            }
+            if let Some(inline) = inline {
+                names.extend(
+                    super::qualified_name_without_file_prefix(inline)
+                        .split("::")
+                        .map(str::to_string),
+                );
+            }
+            names
+        };
+        let declared = modules(&node.file_path, self.inline_module(node));
+        let same_package = self
+            .rust_crates
+            .same_package(&uref.file_path, &node.file_path);
+        let mut parts = module.split("::").peekable();
+        let package = self.rust_crates.package_name(&node.file_path);
+        let named_library = package.is_some()
+            && parts.peek().copied() == package
+            && node.file_path != uref.file_path;
+        let rooted = named_library || parts.peek() == Some(&"crate");
+        if !same_package || named_library {
+            if parts.next() != package {
+                return false;
+            }
+        } else if parts.peek() == Some(&"crate") {
+            parts.next();
+        }
+        if parts.peek().is_none() {
+            if declared.is_empty() {
+                return true;
+            }
+            return self
+                .rust_imports
+                .reexports
+                .get(owner)
+                .is_some_and(|exports| {
+                    exports.iter().any(|(file, path)| {
+                        self.rust_crates.same_package(file, &node.file_path)
+                            && file.ends_with("lib.rs")
+                            && path
+                                .trim_start_matches("crate::")
+                                .split("::")
+                                .eq(declared.iter().map(String::as_str).chain([owner]))
+                    })
+                });
+        }
+        let mut expected = match parts.peek() {
+            Some(&"self" | &"super") => {
+                let mut names = modules(&uref.file_path, self.caller_module(uref));
+                if parts.peek() == Some(&"self") {
+                    parts.next();
+                }
+                while parts.peek() == Some(&"super") {
+                    parts.next();
+                    if names.pop().is_none() {
+                        return false;
+                    }
+                }
+                names
+            }
+            _ if rooted => Vec::new(),
+            _ => modules(&uref.file_path, self.caller_module(uref)),
+        };
+        expected.extend(parts.map(str::to_string));
+        declared == expected
+    }
+
+    /// Return all equally eligible methods. An empty set permits the ordinary
+    /// trait and alias fallbacks, while a tie must stop resolution.
+    pub(super) fn rust_methods(&self, uref: &UnresolvedRef) -> Vec<&'a Node> {
+        let path = rust_calls::spelling(&uref.reference_name);
+        let Some(owner) = path_type(path) else {
+            return Vec::new();
+        };
+        let Some((prefix, method)) = path.rsplit_once("::") else {
+            return Vec::new();
+        };
+        let Some(methods) = self
+            .rust_imports
+            .methods
+            .get(owner)
+            .and_then(|names| names.get(method))
+        else {
+            return Vec::new();
+        };
+        let module = prefix
+            .split('<')
+            .next()
+            .unwrap_or(prefix)
+            .trim_end_matches("::")
+            .rsplit_once("::")
+            .map(|(module, _)| module);
+        let caller = self.caller_module(uref);
+        let mut best = Vec::new();
+        let mut rank = (0, false);
+        for &node in methods {
+            if !self.is_candidate(uref, node) || lacks_receiver(uref, node) {
+                continue;
+            }
+            let enclosing = self.inline_module(node);
+            let local = node.file_path == uref.file_path
+                && caller.map(|m| &m.id) == enclosing.map(|m| &m.id);
+            let priority = if let Some(module) = module {
+                if !self.matches_module(uref, module, node, owner) {
+                    continue;
+                }
+                3
+            } else if local {
+                3
+            } else if node.file_path == uref.file_path {
+                2
+            } else {
+                1
+            };
+            // Inherent methods precede trait implementations on the same type.
+            let inherent = node
+                .parent_id
+                .as_deref()
+                .and_then(|id| self.node_id_cache.get(id))
+                .is_some_and(|parent| {
+                    parent.kind == NodeKind::Impl
+                        && !parent
+                            .signature
+                            .as_deref()
+                            .is_some_and(|sig| sig.contains(" for "))
+                });
+            let priority = (priority, inherent);
+            if priority > rank {
+                best.clear();
+                rank = priority;
+            }
+            if priority == rank {
+                best.push(node);
+            }
+        }
+        best
+    }
+
+    pub(super) fn resolve_rust_path(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        let path = rust_calls::spelling(&uref.reference_name);
+        let mut plain = uref.clone();
+        path.clone_into(&mut plain.reference_name);
+        if super::rust_library::is_library_path(&plain) {
+            return self.resolve_library_path(&plain);
+        }
+        match self.rust_methods(uref).as_slice() {
+            [node] => {
+                return Some(ResolvedRef {
+                    original: uref.clone(),
+                    target_node_id: node.id.clone(),
+                    confidence: 0.95,
+                    resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+                })
+            }
+            [] => {}
+            _ => return None,
+        }
+        let owner = path_type(path)?;
+        let typed = rust_calls::typed_path(&uref.reference_name).is_some();
+        if typed
+            && !self.is_known_name(owner)
+            && !PRELUDE_TYPES.contains(&owner)
+            && path.matches("::").count() == 1
+            && !self.rust_imports.aliases.contains(owner)
+        {
+            let name = simple_ref_name(path);
+            plain.reference_name = rust_calls::encode_method(name);
+            return self.resolve_rust_method(&plain, name);
+        }
+        if path.matches("::").count() > 1
+            && !path.contains('<')
+            && !self.is_rust_type_alias(owner)
+            && !self.rust_imports.aliases.contains(owner)
+        {
+            return None;
+        }
+        if typed {
+            return self.try_exact_name_match_simple(
+                &plain,
+                simple_ref_name(path),
+                Reachability::Unrestricted,
+                super::PATH_TAIL_MATCH,
+            );
+        }
+        self.resolve_ordinary_ref(&plain)
     }
 
     /// Keeps the members of the type that a Rust call names.

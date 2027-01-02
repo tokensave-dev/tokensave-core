@@ -411,6 +411,35 @@ async fn a_library_outside_of_src_can_use_every_folder() {
     );
 }
 
+#[tokio::test]
+async fn qualified_method_prefers_its_module_over_duplicate_suffixes() {
+    let fixture = "struct Fixture; impl Fixture { fn new() -> Self { Fixture } }\n";
+    let inline = format!("mod inner {{\n{fixture}fn run() {{ Fixture::new(); }}\n}}\n");
+    let (_dir, graph) = indexed(&[
+        ("Cargo.toml", &manifest("app", "")),
+        ("src/lib.rs", "// integration targets\n"),
+        ("tests/a.rs", fixture),
+        (
+            "tests/b.rs",
+            &format!("{fixture}fn run() {{ Fixture::new(); }}\n"),
+        ),
+        (
+            "tests/c.rs",
+            &format!("{fixture}{inline}fn run() {{ Fixture::new(); }}\n"),
+        ),
+    ])
+    .await;
+
+    assert_eq!(
+        calls(&graph).await,
+        edges(&[
+            "tests/b.rs::run -> tests/b.rs::Fixture::new",
+            "tests/c.rs::inner::run -> tests/c.rs::inner::Fixture::new",
+            "tests/c.rs::run -> tests/c.rs::Fixture::new",
+        ])
+    );
+}
+
 const PROCESS: &str = "pub struct Command;\n\
     impl Command { pub fn new(_program: &str) -> Command { Command } }\n";
 
@@ -687,4 +716,186 @@ async fn proc_macro_and_test_need_no_declaration_in_a_file_that_names_them() {
         let (_dir, ts) = indexed(&files).await;
         assert_eq!(calls(&ts).await, expected, "{source}");
     }
+}
+
+#[tokio::test]
+async fn receiver_evidence_and_scoped_imports_survive_sync() {
+    let source = r"
+        mod checkout;
+        use std::time::Instant;
+        fn open(dir: std::fs::DirEntry) { dir.path(); }
+        fn local() { use std::time::Instant; Instant::now(); }
+        mod child { use super::*; fn run() { Instant::now(); } }
+        fn make() { use crate::checkout::{Recorder as S}; S::with_tape(1); }
+        fn target(value: crate::checkout::Checkout) {
+            { let value: std::fs::DirEntry = todo!(); value.path(); }
+            value.path();
+        }
+        fn uncertain() { unknown().path(); }
+    ";
+    let (dir, ts) = indexed(&[
+        ("src/lib.rs", source),
+        (
+            "src/checkout.rs",
+            "pub struct Checkout; impl Checkout { pub fn path(&self) {} }
+            pub struct Recorder; impl Recorder { pub fn with_tape(_: usize) {} }",
+        ),
+        (
+            "src/unrelated.rs",
+            "struct S; impl S { fn with_tape(_: usize) {} } fn now() {}",
+        ),
+    ])
+    .await;
+    let expected = edges(&[
+        "src/lib.rs::make -> src/checkout.rs::Recorder::with_tape",
+        "src/lib.rs::target -> src/checkout.rs::Checkout::path",
+        "src/lib.rs::uncertain -> src/checkout.rs::Checkout::path",
+    ]);
+    assert_eq!(calls(&ts).await, expected);
+    let links = ts
+        .db()
+        .get_edges_by_kind(EdgeKind::Calls)
+        .await
+        .expect("links");
+    assert_eq!(links.len(), 3);
+    assert!(links
+        .iter()
+        .any(|edge| edge.resolved_by == Some(tokensave_core::types::ResolvedBy::SimpleNameMatch)));
+    write(dir.path(), "src/lib.rs", &format!("// moved\n{source}"));
+    ts.sync().await.expect("sync");
+    assert_eq!(calls(&ts).await, expected);
+}
+
+#[tokio::test]
+async fn equal_local_methods_remain_ambiguous() {
+    let (_dir, ts) = indexed(&[(
+        "src/lib.rs",
+        "struct Fixture;
+        impl One for Fixture { fn make() {} }
+        impl Two for Fixture { fn make() {} }
+        fn run() { Fixture::make(); }",
+    )])
+    .await;
+    assert!(calls(&ts).await.is_empty());
+    let ties = ts.db().get_ambiguous_calls(None, 10).await.expect("ties");
+    assert_eq!(ties.len(), 1);
+    assert_eq!(ties[0].candidate_node_ids.len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_receivers_and_nested_paths_do_not_fall_back_to_another_owner() {
+    let (_dir, ts) = indexed(&[
+        (
+            "src/lib.rs",
+            r"
+            mod inner { pub struct Foo; impl Foo { pub fn path(&self) {} pub fn make() {} } }
+            pub use inner::Foo;
+            mod child {
+                use crate::Foo;
+                fn run(v: Foo) { v.path(); Foo::make(); }
+                fn closure(v: Foo) { let f = |v: std::fs::DirEntry| v.path(); }
+                fn external(v: tempfile::TempDir) { v.path(); }
+            }
+        ",
+        ),
+        (
+            "src/parent.rs",
+            "mod child; fn nested() { child::Foo::make(); }",
+        ),
+        (
+            "src/parent/child.rs",
+            "pub struct Foo; impl Foo { pub fn make() {} }",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&[
+            "src/lib.rs::child::run -> src/lib.rs::inner::Foo::path",
+            "src/lib.rs::child::run -> src/lib.rs::inner::Foo::make",
+            "src/parent.rs::nested -> src/parent/child.rs::Foo::make",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn crate_and_dependency_paths_select_different_owners() {
+    let (_dir,ts) = indexed(&[
+        ("a/Cargo.toml",&manifest("a","[dependencies]\nb = { path = \"../b\" }\n")),
+        ("b/Cargo.toml",&manifest("b","")),
+        ("a/src/lib.rs","struct Foo; impl Foo { fn make() {} } fn own(){crate::Foo::make();} fn dep(){use b::Foo; Foo::make();}"),
+        ("b/src/lib.rs","pub struct Foo; impl Foo { pub fn make() {} }"),
+    ]).await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&[
+            "a/src/lib.rs::own -> a/src/lib.rs::Foo::make",
+            "a/src/lib.rs::dep -> b/src/lib.rs::Foo::make",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn explicit_import_and_inherent_method_win_before_and_after_sync() {
+    let source = "use std::time::Instant;
+        mod local { pub struct Instant; impl Instant { pub fn now() {} } }
+        mod check { use crate::local::Instant; use super::*; fn run() { Instant::now(); } }
+        pub struct Foo;
+        impl Foo { pub fn act(&self) {} } impl Other for Foo { fn act(&self) {} }
+        trait Other { fn act(&self); }";
+    let caller = "use app::Foo; fn run(v: Foo) {v.act();}";
+    let (dir, ts) = indexed(&[
+        ("Cargo.toml", &manifest("app", "")),
+        ("src/lib.rs", source),
+        ("tests/case.rs", caller),
+    ])
+    .await;
+    for pass in 0..2 {
+        if pass == 1 {
+            write(dir.path(), "tests/case.rs", &format!("// moved\n{caller}"));
+            ts.sync().await.expect("sync");
+        }
+        assert_eq!(
+            calls(&ts).await,
+            edges(&[
+                "src/lib.rs::check::run -> src/lib.rs::local::Instant::now",
+                "tests/case.rs::run -> src/lib.rs::Foo::act",
+            ])
+        );
+        let nodes = ts.get_all_nodes().await.expect("nodes");
+        let target = ts
+            .db()
+            .get_edges_by_kind(EdgeKind::Calls)
+            .await
+            .expect("calls")
+            .into_iter()
+            .find(|edge| {
+                nodes
+                    .iter()
+                    .any(|n| n.id == edge.source && n.file_path == "tests/case.rs")
+            })
+            .expect("integration test call");
+        let method = nodes
+            .iter()
+            .find(|n| n.id == target.target)
+            .expect("method");
+        let owner = nodes
+            .iter()
+            .find(|n| Some(&n.id) == method.parent_id.as_ref())
+            .expect("owner");
+        assert_eq!(owner.signature.as_deref(), Some("impl Foo"));
+    }
+}
+
+#[tokio::test]
+async fn nested_modules_on_one_line_keep_distinct_owners() {
+    let item = "pub mod same { pub struct Foo; impl Foo { pub fn make() {} } }";
+    let source = format!(
+        "mod aa {{ {item} }} mod bb {{ {item} }} fn run() {{ crate::aa::same::Foo::make(); }}"
+    );
+    let (_dir, ts) = indexed(&[("src/lib.rs", &source)]).await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["src/lib.rs::run -> src/lib.rs::aa::same::Foo::make"])
+    );
 }

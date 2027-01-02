@@ -1126,6 +1126,7 @@ impl Database {
     /// default values.
     /// Rust tuple variants keep only the constructor prefix for incremental
     /// resolution, without retaining their payload types or discriminants.
+    /// Rust trait impls retain a marker for method precedence.
     /// A Rust function without `self` gets an empty signature, so that no call on
     /// a receiver resolves to it.
     /// A Java `import static` keeps its signature so the resolver can tell it
@@ -1211,6 +1212,9 @@ impl Database {
                               AND name IN (SELECT reference_leaf FROM unresolved_refs
                                            WHERE reference_name >= ?1 AND reference_name < ?2)
                          THEN signature
+                         WHEN kind = 'impl' AND (file_path LIKE '%.rs' OR file_path LIKE '%.rt')
+                              AND instr(signature, ' for ') > 0
+                         THEN 'impl _ for _'
                          WHEN kind = 'enum_variant' AND file_path LIKE '%.rs'
                               AND substr(ltrim(substr(signature, length(name) + 1),
                                                char(9,10,13,32)), 1, 1) = '('

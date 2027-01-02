@@ -35,7 +35,7 @@ pub(crate) fn typed_path(reference: &str) -> Option<&str> {
 }
 
 /// The reference for a call of the method `name` on some receiver.
-pub(super) fn encode_method(name: &str) -> String {
+pub(crate) fn encode_method(name: &str) -> String {
     format!("{METHOD_PREFIX}{name}")
 }
 

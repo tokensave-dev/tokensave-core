@@ -33,7 +33,8 @@ const JS_EXTRACTION_REVISION: &str = "1";
 const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
 // Re-extract Rust and Rattle files to drop false associated type edges (#147)
 // and to tell macros, conditions and method calls from other calls (#159).
-const RUST_EXTRACTION_REVISION: &str = "3";
+// Version 4 records lexical imports and a single reference per typed call (#147).
+const RUST_EXTRACTION_REVISION: &str = "4";
 
 /// From this number of extracted files, a sync empties the reverse-dispatch
 /// caller map first instead of updating it with every deleted call. Below it,

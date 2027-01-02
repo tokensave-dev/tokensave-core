@@ -1111,18 +1111,17 @@ impl<'a> ReferenceResolver<'a> {
                         .resolve_rust_own_trait(uref, name)
                         .or_else(|| self.resolve_rust_method(uref, name));
                 }
-                if let Some(path) = rust_calls::typed_path(&uref.reference_name) {
-                    let mut method = uref.clone();
-                    path.clone_into(&mut method.reference_name);
-                    let mut resolved = self.resolve_ordinary_ref(&method)?;
-                    resolved
-                        .original
-                        .reference_name
-                        .clone_from(&uref.reference_name);
-                    return Some(resolved);
+                if rust_calls::typed_path(&uref.reference_name).is_none() {
+                    if let Some(variant) = self.resolve_rust_variant(uref) {
+                        return Some(variant);
+                    }
                 }
-                if let Some(variant) = self.resolve_rust_variant(uref) {
-                    return Some(variant);
+                if path_type(&uref.reference_name).is_some()
+                    || rust_calls::typed_path(&uref.reference_name).is_some()
+                {
+                    let mut resolved = self.resolve_rust_path(uref)?;
+                    resolved.original = uref.clone();
+                    return Some(resolved);
                 }
             }
         }
@@ -3488,7 +3487,17 @@ impl<'a> ReferenceResolver<'a> {
             .collect();
         let candidates = self.narrow_to_rust_type(uref, candidates);
 
-        let winners = Self::find_best_matches(uref, &candidates, &self.import_index);
+        let mut methods = if lang_from_path(&uref.file_path) == "rust" {
+            self.rust_methods(uref)
+        } else {
+            Vec::new()
+        };
+        let winners = if methods.len() >= 2 {
+            methods.sort_by_key(|node| &node.id);
+            methods.into_iter().cloned().collect()
+        } else {
+            Self::find_best_matches(uref, &candidates, &self.import_index)
+        };
         if winners.len() < 2 {
             return None;
         }

@@ -74,6 +74,7 @@ const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
 #[derive(Debug, Default)]
 pub(crate) struct RustCrates {
     files: HashMap<String, FilePackage>,
+    package_names: Vec<String>,
     /// For each package, itself and the packages that it can use. `None` when
     /// they are not known.
     reachable: Vec<Option<HashSet<usize>>>,
@@ -151,6 +152,10 @@ impl RustCrates {
         let named_parts = named_parts(&packages, &by_name);
         Self {
             files,
+            package_names: packages
+                .iter()
+                .map(|package| normalized(&package.name))
+                .collect(),
             reachable: reachable_packages(&packages, &by_name, &standard_library),
             standard_library,
             named_parts,
@@ -170,6 +175,19 @@ impl RustCrates {
             return !to.is_private_target || from.is_private_target;
         }
         !to.is_private_target && self.can_use(from.package, to.package)
+    }
+
+    pub(super) fn package_name(&self, file: &str) -> Option<&str> {
+        self.package_names
+            .get(self.files.get(file)?.package)
+            .map(String::as_str)
+    }
+
+    pub(super) fn same_package(&self, from: &str, to: &str) -> bool {
+        self.files
+            .get(from)
+            .zip(self.files.get(to))
+            .is_none_or(|(a, b)| a.package == b.package)
     }
 
     fn can_use(&self, from: usize, to: usize) -> bool {
