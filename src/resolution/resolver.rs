@@ -1113,9 +1113,12 @@ impl<'a> ReferenceResolver<'a> {
                 }
                 if let Some(path) = rust_calls::typed_path(&uref.reference_name) {
                     let mut method = uref.clone();
-                    method.reference_name = path.to_owned();
+                    path.clone_into(&mut method.reference_name);
                     let mut resolved = self.resolve_ordinary_ref(&method)?;
-                    resolved.original = uref.clone();
+                    resolved
+                        .original
+                        .reference_name
+                        .clone_from(&uref.reference_name);
                     return Some(resolved);
                 }
                 if let Some(variant) = self.resolve_rust_variant(uref) {

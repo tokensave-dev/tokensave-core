@@ -1,6 +1,7 @@
 //! Database-backed traversal, caller/callee expansion, and path searches.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
+use std::path::Path;
 
 use crate::db::Database;
 use crate::errors::Result;
@@ -126,7 +127,9 @@ impl<'a> GraphTraverser<'a> {
         };
         if direction == TraversalDirection::Incoming
             && node.kind == NodeKind::EnumVariant
-            && node.file_path.ends_with(".rs")
+            && Path::new(&node.file_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
         {
             return Ok(&[EdgeKind::Uses]);
         }
