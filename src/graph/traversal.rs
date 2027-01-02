@@ -36,7 +36,7 @@ pub struct PathSearch {
 struct PendingVisit {
     node_id: String,
     depth: usize,
-    hierarchy: bool,
+    edge_kinds: &'static [EdgeKind],
 }
 
 /// A predecessor and the edge that reached the current node.
@@ -94,8 +94,6 @@ fn is_hierarchy_kind(kind: &NodeKind) -> bool {
 }
 
 /// The edge kinds a callers or callees step follows from a node.
-// This private predicate result is passed directly from `is_hierarchy_kind` or
-// `is_hierarchy_node`; no call site passes an ambiguous boolean literal.
 fn edge_kinds_for(hierarchy: bool) -> &'static [EdgeKind] {
     if hierarchy {
         &[
@@ -108,12 +106,31 @@ fn edge_kinds_for(hierarchy: bool) -> &'static [EdgeKind] {
     }
 }
 
+/// A `use` declaration can name a variant without constructing or matching it.
+fn is_caller(node: &Node, edge: &Edge) -> bool {
+    edge.kind != EdgeKind::Uses || matches!(node.kind, NodeKind::Function | NodeKind::Method)
+}
+
 impl<'a> GraphTraverser<'a> {
-    /// Whether the start node of a traversal can carry `instantiates` edges.
-    /// A node that is not in the graph follows calls only.
-    async fn is_hierarchy_node(&self, node_id: &str) -> Result<bool> {
+    /// Match and construction sites are uses, not invocations. Follow them
+    /// only when starting a caller search at a Rust variant. Subsequent
+    /// visits traverse the ordinary callers of the enclosing functions.
+    async fn initial_edge_kinds(
+        &self,
+        node_id: &str,
+        direction: TraversalDirection,
+    ) -> Result<&'static [EdgeKind]> {
         let nodes = self.db.get_nodes_by_ids(&[node_id.to_string()]).await?;
-        Ok(nodes.first().is_some_and(|n| is_hierarchy_kind(&n.kind)))
+        let Some(node) = nodes.first() else {
+            return Ok(edge_kinds_for(false));
+        };
+        if direction == TraversalDirection::Incoming
+            && node.kind == NodeKind::EnumVariant
+            && node.file_path.ends_with(".rs")
+        {
+            return Ok(&[EdgeKind::Uses]);
+        }
+        Ok(edge_kinds_for(is_hierarchy_kind(&node.kind)))
     }
 
     /// Creates a new `GraphTraverser` backed by the given database.
@@ -405,6 +422,7 @@ impl<'a> GraphTraverser<'a> {
     /// Gets all nodes that call the given node, up to `max_depth` levels.
     ///
     /// Follows incoming `Calls` and `DeferredCalls` edges to find callers transitively.
+    /// A Rust enum variant starts from functions and methods with `Uses` edges.
     pub async fn get_callers(&self, node_id: &str, max_depth: usize) -> Result<Vec<(Node, Edge)>> {
         Ok(self
             .get_callers_with_depth(node_id, max_depth)
@@ -452,23 +470,22 @@ impl<'a> GraphTraverser<'a> {
         queue.push_back(PendingVisit {
             node_id: node_id.to_string(),
             depth: 0,
-            hierarchy: self.is_hierarchy_node(node_id).await?,
+            edge_kinds: self
+                .initial_edge_kinds(node_id, TraversalDirection::Incoming)
+                .await?,
         });
 
         while let Some(PendingVisit {
             node_id: current_id,
             depth,
-            hierarchy,
+            edge_kinds,
         }) = queue.pop_front()
         {
             if depth >= max_depth {
                 continue;
             }
 
-            let edges = self
-                .db
-                .get_incoming_edges(&current_id, edge_kinds_for(hierarchy))
-                .await?;
+            let edges = self.db.get_incoming_edges(&current_id, edge_kinds).await?;
 
             let caller_ids: Vec<String> = edges
                 .iter()
@@ -492,12 +509,13 @@ impl<'a> GraphTraverser<'a> {
                     continue;
                 }
 
-                if let Some(caller_node) = caller_map.get(caller_id) {
+                if let Some(caller_node) = caller_map.get(caller_id).filter(|n| is_caller(n, &edge))
+                {
                     visited.insert(caller_id.clone());
                     queue.push_back(PendingVisit {
                         node_id: caller_id.clone(),
                         depth: depth + 1,
-                        hierarchy: is_hierarchy_kind(&caller_node.kind),
+                        edge_kinds: edge_kinds_for(is_hierarchy_kind(&caller_node.kind)),
                     });
                     // `depth` is the hop count of `current_id`; the caller we
                     // just found is one hop further out.
@@ -540,22 +558,21 @@ impl<'a> GraphTraverser<'a> {
         queue.push_back(PendingVisit {
             node_id: node_id.to_string(),
             depth: 0,
-            hierarchy: self.is_hierarchy_node(node_id).await?,
+            edge_kinds: self
+                .initial_edge_kinds(node_id, TraversalDirection::Incoming)
+                .await?,
         });
 
         while let Some(PendingVisit {
             node_id: current_id,
             depth,
-            hierarchy,
+            edge_kinds,
         }) = queue.pop_front()
         {
             if depth >= max_depth {
                 continue;
             }
-            let edges = self
-                .db
-                .get_incoming_edges(&current_id, edge_kinds_for(hierarchy))
-                .await?;
+            let edges = self.db.get_incoming_edges(&current_id, edge_kinds).await?;
             let caller_ids: HashSet<String> = edges
                 .iter()
                 .map(|edge| edge.source.clone())
@@ -578,12 +595,13 @@ impl<'a> GraphTraverser<'a> {
                 if visited.contains(caller_id) {
                     continue;
                 }
-                if let Some(caller_node) = caller_map.get(caller_id) {
+                if let Some(caller_node) = caller_map.get(caller_id).filter(|n| is_caller(n, &edge))
+                {
                     visited.insert(caller_id.clone());
                     queue.push_back(PendingVisit {
                         node_id: caller_id.clone(),
                         depth: depth + 1,
-                        hierarchy: is_hierarchy_kind(&caller_node.kind),
+                        edge_kinds: edge_kinds_for(is_hierarchy_kind(&caller_node.kind)),
                     });
                     results.push((caller_node.clone(), edge, depth + 1, None));
                 }
@@ -607,7 +625,7 @@ impl<'a> GraphTraverser<'a> {
                         queue.push_back(PendingVisit {
                             node_id: caller.id.clone(),
                             depth: depth + 1,
-                            hierarchy: is_hierarchy_kind(&caller.kind),
+                            edge_kinds: edge_kinds_for(is_hierarchy_kind(&caller.kind)),
                         });
                     }
                     results.push((caller, edge, depth + 1, Some(dispatch_from)));
@@ -644,23 +662,22 @@ impl<'a> GraphTraverser<'a> {
         queue.push_back(PendingVisit {
             node_id: node_id.to_string(),
             depth: 0,
-            hierarchy: self.is_hierarchy_node(node_id).await?,
+            edge_kinds: self
+                .initial_edge_kinds(node_id, TraversalDirection::Outgoing)
+                .await?,
         });
 
         while let Some(PendingVisit {
             node_id: current_id,
             depth,
-            hierarchy,
+            edge_kinds,
         }) = queue.pop_front()
         {
             if depth >= max_depth {
                 continue;
             }
 
-            let edges = self
-                .db
-                .get_outgoing_edges(&current_id, edge_kinds_for(hierarchy))
-                .await?;
+            let edges = self.db.get_outgoing_edges(&current_id, edge_kinds).await?;
 
             let callee_ids: Vec<String> = edges
                 .iter()
@@ -689,7 +706,7 @@ impl<'a> GraphTraverser<'a> {
                     queue.push_back(PendingVisit {
                         node_id: callee_id.clone(),
                         depth: depth + 1,
-                        hierarchy: is_hierarchy_kind(&callee_node.kind),
+                        edge_kinds: edge_kinds_for(is_hierarchy_kind(&callee_node.kind)),
                     });
                     results.push((callee_node.clone(), edge));
                 }

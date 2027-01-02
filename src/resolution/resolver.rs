@@ -1094,13 +1094,39 @@ impl<'a> ReferenceResolver<'a> {
             Some(CallForm::Method(name)) => return self.resolve_rust_method(uref, name),
             None => {}
         }
-        if uref.reference_kind == EdgeKind::Calls && lang_from_path(&uref.file_path) == "rust" {
-            if let Some(name) = rust_calls::self_method(&uref.reference_name) {
-                return self
-                    .resolve_rust_own_trait(uref, name)
-                    .or_else(|| self.resolve_rust_method(uref, name));
+        if lang_from_path(&uref.file_path) == "rust" {
+            // An expression or pattern must never fall back to a same-named
+            // declaration. Import references still use normal import resolution.
+            if uref.reference_kind == EdgeKind::Uses
+                && self
+                    .node_id_cache
+                    .get(uref.from_node_id.as_str())
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method))
+            {
+                return self.resolve_rust_variant(uref);
+            }
+            if uref.reference_kind == EdgeKind::Calls {
+                if let Some(name) = rust_calls::self_method(&uref.reference_name) {
+                    return self
+                        .resolve_rust_own_trait(uref, name)
+                        .or_else(|| self.resolve_rust_method(uref, name));
+                }
+                if let Some(path) = rust_calls::typed_path(&uref.reference_name) {
+                    let mut method = uref.clone();
+                    method.reference_name = path.to_owned();
+                    let mut resolved = self.resolve_ordinary_ref(&method)?;
+                    resolved.original = uref.clone();
+                    return Some(resolved);
+                }
+                if let Some(variant) = self.resolve_rust_variant(uref) {
+                    return Some(variant);
+                }
             }
         }
+        self.resolve_ordinary_ref(uref)
+    }
+
+    fn resolve_ordinary_ref(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
         // Skip `Uses` edges whose reference name is a stdlib, external crate,
         // or wildcard import path. These create false cross-file edges when
         // two files both `use std::path::Path` — the resolver matches the name
@@ -1732,6 +1758,16 @@ impl<'a> ReferenceResolver<'a> {
     /// protocol (`protocol P: Q`) is not a conformance and stays `Extends`.
     fn edge_kind_for(&self, r: &ResolvedRef) -> EdgeKind {
         let kind = r.original.reference_kind;
+        // A tuple constructor is syntactically a call, but the variant
+        // is a value declaration, just as in a pattern or struct expression.
+        if kind == EdgeKind::Calls
+            && self
+                .node_id_cache
+                .get(r.target_node_id.as_str())
+                .is_some_and(|target| target.kind == NodeKind::EnumVariant)
+        {
+            return EdgeKind::Uses;
+        }
         if kind != EdgeKind::Extends {
             return kind;
         }

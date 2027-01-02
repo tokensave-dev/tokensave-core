@@ -138,6 +138,7 @@ pub(crate) struct ExtractionState {
     /// extend from outside its body (Ruby `refine T do … end`, Clojure
     /// `extend-type T`, Elixir `defimpl …, for: T`). Their nodes record a
     /// `reopens` reference to it. `None` elsewhere.
+    #[cfg(any(feature = "lang-ruby", feature = "lang-elixir"))]
     pub(crate) extension_receiver: Option<(String, u32, u32)>,
 }
 
@@ -194,6 +195,7 @@ impl ExtractionState {
             ruby_body_call_owner_id: None,
             #[cfg(feature = "lang-ruby")]
             in_concern_self_retargeting_block: false,
+            #[cfg(any(feature = "lang-ruby", feature = "lang-elixir"))]
             extension_receiver: None,
         }
     }

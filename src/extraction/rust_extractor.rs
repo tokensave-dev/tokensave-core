@@ -1601,7 +1601,7 @@ impl RustExtractor {
                                         let method = state.node_text(field);
                                         state.unresolved_refs.push(UnresolvedRef {
                                             from_node_id: fn_node_id.to_string(),
-                                            reference_name: format!("{ty}::{method}"),
+                                            reference_name: rust_calls::typed_method(&ty, &method),
                                             reference_kind: EdgeKind::Calls,
                                             line: child.start_position().row as u32,
                                             column: child.start_position().column as u32,
@@ -1626,10 +1626,62 @@ impl RustExtractor {
     /// The callee as written. A call on `self` can span lines, which the
     /// resolver does not expect between `self` and the method.
     fn callee_name(state: &ExtractionState, callee: TsNode<'_>) -> String {
+        // Whitespace and comments around the separator are not part of
+        // either identifier, even when the path spans two lines.
+        if callee.kind() == "scoped_identifier" {
+            if let (Some(owner), Some(name)) = (
+                callee.child_by_field_name("path"),
+                callee.child_by_field_name("name"),
+            ) {
+                return format!("{}::{}", state.node_text(owner), state.node_text(name));
+            }
+        }
         match callee.child_by_field_name("field") {
             Some(method) if is_self_call(callee) => rust_calls::self_call(&state.node_text(method)),
             _ => state.node_text(callee),
         }
+    }
+
+    /// Record the outer path only. In particular, the prefix of
+    /// `Shape::Unit::method` is not a value expression. Direct calls already
+    /// have a reference, which the resolver can bind to a tuple constructor.
+    fn extract_variant_path(state: &mut ExtractionState, path: TsNode<'_>, caller: &str) {
+        let Some(parent) = path.parent() else { return };
+        match parent.kind() {
+            "scoped_identifier"
+            | "scoped_type_identifier"
+            | "macro_invocation"
+            | "scoped_use_list"
+            | "use_declaration"
+            | "use_as_clause"
+            | "use_list" => return,
+            "call_expression" if parent.child_by_field_name("function") == Some(path) => return,
+            "struct_expression" | "struct_pattern" | "tuple_struct_pattern" => {}
+            _ if path.kind() == "scoped_type_identifier" => return,
+            _ => {}
+        }
+        let Some(owner) = path.child_by_field_name("path") else {
+            return;
+        };
+        let Some(name) = path.child_by_field_name("name") else {
+            return;
+        };
+        let qualifier = if owner.utf8_text(&state.source) == Ok("Self") {
+            let Some(ty) = Self::enclosing_impl_type(state) else {
+                return;
+            };
+            ty
+        } else {
+            state.node_text(owner)
+        };
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: caller.to_string(),
+            reference_name: format!("{qualifier}::{}", state.node_text(name)),
+            reference_kind: EdgeKind::Uses,
+            line: path.start_position().row as u32,
+            column: path.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        });
     }
 
     fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
@@ -1638,6 +1690,9 @@ impl RustExtractor {
             loop {
                 let child = cursor.node();
                 match child.kind() {
+                    "scoped_identifier" | "scoped_type_identifier" => {
+                        Self::extract_variant_path(state, child, fn_node_id);
+                    }
                     "call_expression" => {
                         if let Some(callee) = child.child_by_field_name("function") {
                             let callee_name = Self::callee_name(state, callee);
