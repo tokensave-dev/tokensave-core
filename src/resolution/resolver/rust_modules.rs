@@ -22,6 +22,7 @@ const SELF_PARAMETER: &str = "self";
 const PRELUDE_TYPES: [&str; 5] = ["Vec", "String", "Box", "Option", "Result"];
 
 const PROC_MACRO_CONFIDENCE: f64 = 0.9;
+const VARIANT_CONFIDENCE: f64 = 0.95;
 const OWN_TRAIT_CONFIDENCE: f64 = 0.95;
 
 /// The attribute of a function that implements a function-like macro.
@@ -61,6 +62,7 @@ pub(in crate::resolution) fn import_aliases(import: &str) -> impl Iterator<Item 
 /// The type that a `Type::function` path names, without generic arguments.
 /// `None` for `Self`, for a module and for `<T as Trait>::function`.
 pub(in crate::resolution) fn path_type(path: &str) -> Option<&str> {
+    let path = rust_calls::spelling(path);
     let (qualifier, _) = path.rsplit_once("::")?;
     let plain = match qualifier.split_once('<') {
         Some((plain, _)) if qualifier.ends_with('>') => plain.trim_end_matches("::"),
@@ -187,6 +189,86 @@ impl<'a> ReferenceResolver<'a> {
                         .rust_crates
                         .part_to_name(&uref.file_path, &node.file_path)
                         .is_some_and(|part| self.names_part(uref, part, node))))
+    }
+
+    /// Match the enum as well as the leaf. A unique leaf alone is not
+    /// evidence: e.g. `Other::Unit` cannot refer to `Shape::Unit`.
+    pub(super) fn resolve_rust_variant(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        let (path, leaf) = uref.reference_name.rsplit_once("::")?;
+        let candidates = self.name_cache.get(leaf.trim())?;
+        if !candidates.iter().any(|n| n.kind == NodeKind::EnumVariant) {
+            return None;
+        }
+        let path = if path.trim() == SELF_TYPE {
+            let caller = self.node_id_cache.get(uref.from_node_id.as_str())?;
+            let parent = self.node_id_cache.get(caller.parent_id.as_deref()?)?;
+            if parent.kind != NodeKind::Impl {
+                return None;
+            }
+            parent.name.as_str()
+        } else {
+            path
+        };
+        let path = path.split('<').next()?.trim().trim_end_matches("::");
+        let (prefix, owner) = path.rsplit_once("::").unwrap_or(("", path));
+        let owner = owner.trim();
+        let module = path_scope(prefix);
+        // A type in the caller's own module shadows names elsewhere even
+        // when it has no such variant (e.g. an associated constant).
+        let local = if prefix.is_empty() || prefix == "self" {
+            let scope = self.caller_module(uref).map(|m| &m.id);
+            self.name_cache.get(owner).and_then(|types| {
+                types.iter().find(|ty| {
+                    matches!(
+                        ty.kind,
+                        NodeKind::Enum | NodeKind::Struct | NodeKind::TypeAlias
+                    ) && ty.file_path == uref.file_path
+                        && self.inline_module(ty).map(|m| &m.id) == scope
+                })
+            })
+        } else {
+            None
+        };
+        let mut matches = candidates.iter().filter(|node| {
+            if node.kind != NodeKind::EnumVariant
+                || lang_from_path(&node.file_path) != "rust"
+                || !self.is_nameable_from_rust(uref, node)
+            {
+                return false;
+            }
+            if let Some(ty) = local {
+                if ty.kind != NodeKind::Enum
+                    || node.qualified_name.rsplit_once("::").map(|(name, _)| name)
+                        != Some(ty.qualified_name.as_str())
+                {
+                    return false;
+                }
+            }
+            let mut parts = super::qualified_name_without_file_prefix(node)
+                .rsplit("::")
+                .skip(1);
+            if parts.next() != Some(owner) {
+                return false;
+            }
+            if let Some(module) = module {
+                if parts.next().or_else(|| module_name(&node.file_path)) != Some(module) {
+                    return false;
+                }
+            }
+            uref.reference_kind != EdgeKind::Calls
+                || node
+                    .signature
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(&node.name))
+                    .is_some_and(|s| s.trim_start().starts_with('('))
+        });
+        let only = matches.next()?;
+        matches.next().is_none().then(|| ResolvedRef {
+            original: uref.clone(),
+            target_node_id: only.id.clone(),
+            confidence: VARIANT_CONFIDENCE,
+            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+        })
     }
 
     /// Links a macro call to the function with `#[proc_macro]` that implements

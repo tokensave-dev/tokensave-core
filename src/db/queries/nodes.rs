@@ -1124,6 +1124,8 @@ impl Database {
     /// C++ functions and constructors that share a name with a call carrying an
     /// argument count keep theirs: the resolver reads parameter lists and
     /// default values.
+    /// Rust tuple variants keep only the constructor prefix for incremental
+    /// resolution, without retaining their payload types or discriminants.
     /// A Rust function without `self` gets an empty signature, so that no call on
     /// a receiver resolves to it.
     /// A Java `import static` keeps its signature so the resolver can tell it
@@ -1209,6 +1211,10 @@ impl Database {
                               AND name IN (SELECT reference_leaf FROM unresolved_refs
                                            WHERE reference_name >= ?1 AND reference_name < ?2)
                          THEN signature
+                         WHEN kind = 'enum_variant' AND file_path LIKE '%.rs'
+                              AND substr(ltrim(substr(signature, length(name) + 1),
+                                               char(9,10,13,32)), 1, 1) = '('
+                         THEN name || '('
                          WHEN (file_path LIKE '%.rs' OR file_path LIKE '%.rt')
                               AND kind IN ('function', 'method')
                               AND instr(signature, 'self') = 0

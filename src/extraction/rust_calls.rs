@@ -7,6 +7,7 @@
 
 const MACRO_PREFIX: &str = "<rust-macro>::";
 const METHOD_PREFIX: &str = "<rust-method>::";
+const TYPED_PREFIX: &str = "<rust-typed>::";
 const SELF_PREFIX: &str = "self.";
 
 /// A call with a form that limits its possible targets.
@@ -21,6 +22,16 @@ pub(crate) enum CallForm<'r> {
 /// The reference for a call of the macro `path`.
 pub(super) fn encode_macro(path: &str) -> String {
     format!("{MACRO_PREFIX}{path}")
+}
+
+/// A receiver inferred from a binding. The same spelling written directly
+/// in the source could instead be a tuple variant constructor.
+pub(super) fn typed_method(ty: &str, method: &str) -> String {
+    format!("{TYPED_PREFIX}{ty}::{method}")
+}
+
+pub(crate) fn typed_path(reference: &str) -> Option<&str> {
+    reference.strip_prefix(TYPED_PREFIX)
 }
 
 /// The reference for a call of the method `name` on some receiver.
@@ -50,7 +61,7 @@ pub(crate) fn decode(reference: &str) -> Option<CallForm<'_>> {
 pub(crate) fn spelling(reference: &str) -> &str {
     match decode(reference) {
         Some(CallForm::Macro(name) | CallForm::Method(name)) => name,
-        None => reference,
+        None => typed_path(reference).unwrap_or(reference),
     }
 }
 
