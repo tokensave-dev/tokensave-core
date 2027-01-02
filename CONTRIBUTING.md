@@ -25,6 +25,18 @@ cargo check --locked --all-targets --no-default-features --features medium
 cargo audit --deny unsound --deny yanked
 ```
 
+The required CI check runs a focused semantic graph suite on version-only
+release PRs. Code changes exercise the same tests through the regular test
+matrix. Keep new regression cases with their existing fixture suites.
+
+| Regression | Integration test |
+| --- | --- |
+| Ambiguous call ownership and removal | `ambiguous_call_integrity_test` |
+| Java method targets and superclass dispatch | `java_call_resolution_test` |
+| Import aliases, cross-module calls, and external namesakes | `python_import_alias_test` |
+| Rust crate boundaries and external receiver false positives | `rust_crate_boundaries_test` |
+| Stale relationships and incremental versus full indexing | `sync_stale_edges_test` |
+
 Releases are published to crates.io only; GitHub carries no release binaries
 or other release assets (see [AGENTS.md](AGENTS.md)). Core and the CLI have
 independent version numbers. Publish the tested core crate first, then update
