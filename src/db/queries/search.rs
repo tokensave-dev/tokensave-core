@@ -53,6 +53,15 @@ fn ranked_search_params(query: &str, limit: usize, paths_json: Option<&str>) -> 
     params
 }
 
+/// The identity of a node that a given caller calls.
+pub(crate) struct CalleeName {
+    pub(crate) caller_id: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) qualified_name: String,
+    pub(crate) file_path: String,
+}
+
 impl Database {
     /// Replaces executable-body FTS documents in one prepared-statement
     /// transaction. Callers delete stale documents by file before supplying
@@ -62,20 +71,30 @@ impl Database {
         &self,
         documents: &[ExecutableBodyDocument],
     ) -> Result<()> {
+        self.replace_executable_body_documents(&[], documents).await
+    }
+
+    /// Replaces the bodies of `file_paths` with `documents` in one transaction.
+    pub(crate) async fn replace_executable_body_documents(
+        &self,
+        file_paths: &[&str],
+        documents: &[ExecutableBodyDocument],
+    ) -> Result<()> {
         crate::profile::measure_write(
             DbOp::InsertExecutableBodyDocuments,
             documents.len(),
-            self.insert_executable_body_documents_unprofiled(documents),
+            self.replace_executable_body_documents_unprofiled(file_paths, documents),
         )
         .await
     }
 
-    /// Unprofiled body of [`Self::insert_executable_body_documents`].
-    async fn insert_executable_body_documents_unprofiled(
+    /// Unprofiled body of [`Self::replace_executable_body_documents`].
+    async fn replace_executable_body_documents_unprofiled(
         &self,
+        file_paths: &[&str],
         documents: &[ExecutableBodyDocument],
     ) -> Result<()> {
-        if documents.is_empty() {
+        if file_paths.is_empty() && documents.is_empty() {
             return Ok(());
         }
         let tx = self
@@ -85,6 +104,15 @@ impl Database {
                 message: format!("failed to begin executable body insert: {e}"),
                 operation: "insert_executable_body_documents".to_string(),
             })?;
+        if !file_paths.is_empty() {
+            // The index has no key for the path, so every statement reads all of it.
+            tx.execute(
+                "DELETE FROM executable_body_fts
+                 WHERE file_path IN (SELECT value FROM json_each(?1))",
+                params![serde_json::to_string(file_paths)?],
+            )
+            .await?;
+        }
         let stmt = self
             .conn()
             .prepare(
@@ -515,6 +543,95 @@ impl Database {
             counts.insert(id, cnt);
         }
         Ok(counts)
+    }
+
+    /// Returns the nodes that each of `caller_ids` calls, once per pair, in a
+    /// stable order. `paths_json` limits the callees to the listed files.
+    pub(crate) async fn callee_names(
+        &self,
+        caller_ids: &[String],
+        paths_json: Option<&str>,
+    ) -> Result<Vec<CalleeName>> {
+        if caller_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = build_qmark_placeholders(caller_ids.len());
+        let scope = if paths_json.is_some() {
+            "AND n.file_path IN (SELECT value FROM json_each(?))"
+        } else {
+            ""
+        };
+        // The unary `+` keeps SQLite from choosing the index on `kind`, which
+        // would read every call edge of the project.
+        let sql = format!(
+            "SELECT DISTINCT e.source, n.id, n.name, n.qualified_name, n.file_path
+             FROM edges e JOIN nodes n ON n.id = e.target
+             WHERE e.source IN ({placeholders}) AND +e.kind = 'calls' {scope}
+             ORDER BY n.file_path, n.start_line, n.id",
+        );
+        let mut param_values: Vec<libsql::Value> = caller_ids
+            .iter()
+            .map(|id| libsql::Value::Text(id.clone()))
+            .collect();
+        param_values.extend(paths_json.map(|paths| libsql::Value::Text(paths.to_string())));
+        let mut rows = self
+            .profiled_query(
+                DbOp::CalleeNames,
+                &sql,
+                libsql::params_from_iter(param_values),
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query callee names: {e}"),
+                operation: "callee_names".to_string(),
+            })?;
+        let to_callee = |row: &libsql::Row| -> std::result::Result<CalleeName, libsql::Error> {
+            Ok(CalleeName {
+                caller_id: get_string_lossy(row, 0)?,
+                id: get_string_lossy(row, 1)?,
+                name: get_string_lossy(row, 2)?,
+                qualified_name: get_string_lossy(row, 3)?,
+                file_path: get_string_lossy(row, 4)?,
+            })
+        };
+        collect_rows(&mut rows, to_callee, "callee_names").await
+    }
+
+    /// Returns how many different nodes call each of `node_ids`. Unlike
+    /// [`Self::batch_incoming_call_counts`], several calls from one caller
+    /// count once. Nodes without callers are omitted.
+    pub(crate) async fn distinct_caller_counts(
+        &self,
+        node_ids: &[String],
+    ) -> Result<HashMap<String, u64>> {
+        if node_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = build_qmark_placeholders(node_ids.len());
+        let sql = format!(
+            "SELECT target, COUNT(DISTINCT source) FROM edges
+             WHERE target IN ({placeholders}) AND kind = 'calls' GROUP BY target",
+        );
+        let param_values: Vec<libsql::Value> = node_ids
+            .iter()
+            .map(|id| libsql::Value::Text(id.clone()))
+            .collect();
+        let mut rows = self
+            .profiled_query(
+                DbOp::DistinctCallerCounts,
+                &sql,
+                libsql::params_from_iter(param_values),
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to count callers: {e}"),
+                operation: "distinct_caller_counts".to_string(),
+            })?;
+        let to_count = |row: &libsql::Row| -> std::result::Result<(String, u64), libsql::Error> {
+            Ok((get_string_lossy(row, 0)?, row.get::<u64>(1)?))
+        };
+        let counts = collect_rows(&mut rows, to_count, "distinct_caller_counts").await?;
+        Ok(counts.into_iter().collect())
     }
 
     /// Finds nodes whose `name` column exactly matches one of the given names

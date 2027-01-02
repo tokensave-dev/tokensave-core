@@ -1,11 +1,14 @@
 /// Tree-sitter based Rust source code extractor.
 ///
 /// Parses Rust source files and emits nodes and edges for the code graph.
+use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Range, Tree};
 
 use crate::extraction::complexity::{count_complexity, RUST_COMPLEXITY};
+use crate::extraction::rust_calls;
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -17,6 +20,15 @@ const MAX_MACRO_ITEM_DEPTH: usize = 8;
 const RUST_ITEM_KEYWORDS: &[&str] = &[
     "fn", "struct", "enum", "trait", "impl", "use", "const", "static", "type", "mod",
 ];
+
+/// The node kind of `self`.
+const SELF_KIND: &str = "self";
+
+/// The macro that evaluates a configuration condition.
+const CFG_MACRO: &str = "cfg";
+
+/// What combines configuration conditions.
+const CONDITION_NAMES: [&str; 3] = ["all", "any", "not"];
 
 /// Extracts code graph nodes and edges from Rust source files using tree-sitter.
 pub struct RustExtractor;
@@ -31,6 +43,8 @@ struct ExtractionState {
     edges: Vec<Edge>,
     unresolved_refs: Vec<UnresolvedRef>,
     errors: Vec<String>,
+    imports: HashMap<String, String>,
+    declaration_ids: HashSet<String>,
     /// Stack of (name, `node_id`) for building qualified names and parent edges.
     node_stack: Vec<(String, String)>,
     file_path: String,
@@ -55,6 +69,8 @@ impl ExtractionState {
             edges: Vec::new(),
             unresolved_refs: Vec::new(),
             errors: Vec::new(),
+            imports: HashMap::new(),
+            declaration_ids: HashSet::new(),
             node_stack: Vec::new(),
             file_path: file_path.to_string(),
             source: source.as_bytes().to_vec(),
@@ -62,6 +78,50 @@ impl ExtractionState {
             expand_item_macros,
             macro_depth: 0,
             macro_parser: None,
+        }
+    }
+
+    /// Multiple impls or methods can share a line and name. Preserve the
+    /// usual ID except where it would overwrite an earlier declaration.
+    fn declaration_id(&mut self, kind: &NodeKind, name: &str, line: u32, column: u32) -> String {
+        let id = generate_node_id(&self.file_path, kind, name, line);
+        if self.declaration_ids.insert(id.clone()) {
+            id
+        } else {
+            generate_node_id(&self.file_path, kind, &format!("{name}@{column}"), line)
+        }
+    }
+
+    /// Imports apply throughout a block, including before the declaration.
+    fn imports_in(&self, node: TsNode<'_>) -> HashMap<String, String> {
+        let mut imports = HashMap::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "use_declaration" {
+                if let Some(tree) = child.child_by_field_name("argument") {
+                    let text = self.node_text(tree);
+                    if text == "super::*" {
+                        for (name, path) in &self.imports {
+                            imports.entry(name.clone()).or_insert_with(|| path.clone());
+                        }
+                    } else {
+                        imports.extend(use_bindings(&text));
+                    }
+                }
+            }
+        }
+        imports
+    }
+
+    fn expand_owner(&self, path: String) -> String {
+        let (root, rest) = path.split_once("::").unwrap_or((&path, ""));
+        let Some(import) = self.imports.get(root) else {
+            return path;
+        };
+        if rest.is_empty() {
+            import.clone()
+        } else {
+            format!("{import}::{rest}")
         }
     }
 
@@ -172,6 +232,14 @@ impl RustExtractor {
 
     /// Visit all named children of a node.
     fn visit_children(state: &mut ExtractionState, node: TsNode<'_>) {
+        let module = node.kind() == "source_file"
+            || node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "mod_item");
+        let outer = module.then(|| {
+            let imports = state.imports_in(node);
+            mem::replace(&mut state.imports, imports)
+        });
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
@@ -181,6 +249,9 @@ impl RustExtractor {
                     break;
                 }
             }
+        }
+        if let Some(imports) = outer {
+            state.imports = imports;
         }
     }
 
@@ -232,7 +303,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &kind, &name, start_line);
+        let id = state.declaration_id(&kind, &name, start_line, start_column);
         let metrics = count_complexity(node, &RUST_COMPLEXITY, &state.source);
 
         let graph_node = Node {
@@ -278,17 +349,9 @@ impl RustExtractor {
             });
         }
 
-        // Extract call sites from the function body.
-        Self::extract_call_sites(state, node, &id);
-
-        // Receiver-type-aware method calls (#141): `recv.method()` is otherwise
-        // emitted only as the bare `method`, which mis-resolves when several
-        // types define a method of that name. Build a local var->type table and
-        // emit a precise `Type::method` ref so the resolver's qualified/suffix
-        // match binds to the right impl.
         let self_type = Self::enclosing_impl_type(state);
-        let var_types = Self::collect_var_types(state, node, self_type.as_deref());
-        Self::extract_typed_method_calls(state, node, &id, &var_types);
+        let mut variables = Self::collect_var_types(state, node, self_type.as_deref());
+        Self::extract_call_sites(state, node, &id, &mut variables);
 
         // Extract attribute annotations (e.g. #[test], #[inline]).
         Self::extract_annotations_from_modifiers(state, node, &id);
@@ -326,7 +389,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Struct, &name, start_line);
+        let id = state.declaration_id(&NodeKind::Struct, &name, start_line, start_column);
 
         let graph_node = Node {
             id: id.clone(),
@@ -395,7 +458,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Enum, &name, start_line);
+        let id = state.declaration_id(&NodeKind::Enum, &name, start_line, start_column);
 
         let graph_node = Node {
             id: id.clone(),
@@ -463,7 +526,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Trait, &name, start_line);
+        let id = state.declaration_id(&NodeKind::Trait, &name, start_line, start_column);
 
         let graph_node = Node {
             id: id.clone(),
@@ -581,7 +644,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), type_name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Impl, &type_name, start_line);
+        let id = state.declaration_id(&NodeKind::Impl, &type_name, start_line, start_column);
 
         let signature = if let Some(ref trait_n) = trait_name {
             Some(format!("impl {trait_n} for {type_name}"))
@@ -870,7 +933,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::TypeAlias, &name, start_line);
+        let id = state.declaration_id(&NodeKind::TypeAlias, &name, start_line, start_column);
 
         let graph_node = Node {
             id: id.clone(),
@@ -926,7 +989,7 @@ impl RustExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Module, &name, start_line);
+        let id = state.declaration_id(&NodeKind::Module, &name, start_line, start_column);
 
         let graph_node = Node {
             id: id.clone(),
@@ -1001,7 +1064,7 @@ impl RustExtractor {
         if let Some(parent_id) = state.parent_node_id() {
             state.unresolved_refs.push(UnresolvedRef {
                 from_node_id: parent_id.to_string(),
-                reference_name: macro_name,
+                reference_name: rust_calls::encode_macro(&macro_name),
                 reference_kind: EdgeKind::Calls,
                 line: start_line,
                 column: start_column,
@@ -1392,8 +1455,8 @@ impl RustExtractor {
 
     /// Normalizes a Rust type-expression text to a bare type name for
     /// `Type::method` matching: strips leading `&`/`&mut`/`mut`/lifetimes,
-    /// generic arguments, and any path prefix. `&mut MermaidRenderer` ->
-    /// `MermaidRenderer`, `std::vec::Vec<u8>` -> `Vec`. Returns `None` for
+    /// generic arguments, retaining module paths. `&mut MermaidRenderer` ->
+    /// `MermaidRenderer`, `std::vec::Vec<u8>` -> `std::vec::Vec`. Returns `None` for
     /// shapes that aren't a plain named type (tuples, slices, `dyn`, etc.).
     fn normalize_type_name(raw: &str) -> Option<String> {
         let mut s = raw.trim();
@@ -1425,7 +1488,7 @@ impl RustExtractor {
         if !first.is_alphabetic() && first != '_' {
             return None;
         }
-        Some(seg.to_string())
+        Some(s.to_string())
     }
 
     /// Extracts the bound identifier from a `let` pattern (`x` or `mut x`).
@@ -1480,15 +1543,14 @@ impl RustExtractor {
         }
     }
 
-    /// Builds a `var-name -> type-name` table for a function body from typed
-    /// parameters and `let` bindings (annotation or constructor RHS). `self`
+    /// Seeds the local type table from typed parameters. `self`
     /// maps to the enclosing impl type.
     fn collect_var_types(
         state: &ExtractionState,
         fn_node: TsNode<'_>,
         self_type: Option<&str>,
-    ) -> std::collections::HashMap<String, String> {
-        let mut map = std::collections::HashMap::new();
+    ) -> HashMap<String, String> {
+        let mut map = HashMap::new();
         if let Some(t) = self_type {
             map.insert("self".to_string(), t.to_string());
         }
@@ -1504,7 +1566,12 @@ impl RustExtractor {
                         ) {
                             if pat.kind() == "identifier" {
                                 if let Some(tn) = Self::normalize_type_name(&state.node_text(ty)) {
-                                    map.insert(state.node_text(pat), tn);
+                                    let ty = if tn == "Self" {
+                                        self_type.unwrap_or(&tn).to_string()
+                                    } else {
+                                        state.expand_owner(tn)
+                                    };
+                                    map.insert(state.node_text(pat), ty);
                                 }
                             }
                         }
@@ -1515,113 +1582,166 @@ impl RustExtractor {
                 }
             }
         }
-        if let Some(body) = fn_node.child_by_field_name("body") {
-            Self::collect_let_types(state, body, self_type, &mut map);
-        }
         map
     }
 
-    /// Recursively records `let`-binding types into `map`, skipping nested
-    /// function items (they have their own scope).
-    fn collect_let_types(
+    /// Keep a typed call as one reference. A second bare reference would
+    /// let an unrelated method win even when the receiver rules it out.
+    fn receiver_call(
         state: &ExtractionState,
-        node: TsNode<'_>,
-        self_type: Option<&str>,
-        map: &mut std::collections::HashMap<String, String>,
-    ) {
-        let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let c = cursor.node();
-                if c.kind() == "let_declaration" {
-                    if let Some(var) = c
-                        .child_by_field_name("pattern")
-                        .and_then(|pat| Self::binding_ident(state, pat))
-                    {
-                        let ty = c
-                            .child_by_field_name("type")
-                            .and_then(|t| Self::normalize_type_name(&state.node_text(t)))
-                            .or_else(|| {
-                                c.child_by_field_name("value")
-                                    .and_then(|v| Self::infer_expr_type(state, v, self_type))
-                            });
-                        if let Some(t) = ty {
-                            map.insert(var, t);
-                        }
-                    }
-                }
-                if c.kind() != "function_item" {
-                    Self::collect_let_types(state, c, self_type, map);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+        callee: TsNode<'_>,
+        variables: &HashMap<String, String>,
+    ) -> Option<String> {
+        let receiver = callee.child_by_field_name("value")?;
+        let field = callee.child_by_field_name("field")?;
+        let method = state.node_text(field);
+        if matches!(receiver.kind(), "identifier" | "self") {
+            if let Some(ty) = variables.get(&state.node_text(receiver)) {
+                return Some(rust_calls::typed_method(ty, &method));
             }
+        }
+        None
+    }
+
+    fn callee_name(state: &ExtractionState, callee: TsNode<'_>) -> String {
+        // Whitespace and comments around the separator are not part of
+        // either identifier, even when the path spans two lines.
+        if callee.kind() == "scoped_identifier" {
+            if let (Some(owner), Some(name)) = (
+                callee.child_by_field_name("path"),
+                callee.child_by_field_name("name"),
+            ) {
+                return format!("{}::{}", state.node_text(owner), state.node_text(name));
+            }
+        }
+        match callee.child_by_field_name("field") {
+            Some(method) if is_self_call(callee) => rust_calls::self_call(&state.node_text(method)),
+            _ => state.node_text(callee),
         }
     }
 
-    /// Emits a precise `Type::method` Calls ref for every `recv.method(...)`
-    /// whose receiver type is known from `var_types` (or `self`).
-    fn extract_typed_method_calls(
+    /// Record the outer path only. In particular, the prefix of
+    /// `Shape::Unit::method` is not a value expression. Direct calls already
+    /// have a reference, which the resolver can bind to a tuple constructor.
+    fn extract_variant_path(state: &mut ExtractionState, path: TsNode<'_>, caller: &str) {
+        let Some(parent) = path.parent() else { return };
+        match parent.kind() {
+            "scoped_identifier"
+            | "scoped_type_identifier"
+            | "macro_invocation"
+            | "scoped_use_list"
+            | "use_declaration"
+            | "use_as_clause"
+            | "use_list" => return,
+            "call_expression" if parent.child_by_field_name("function") == Some(path) => return,
+            "struct_expression" | "struct_pattern" | "tuple_struct_pattern" => {}
+            _ if path.kind() == "scoped_type_identifier" => return,
+            _ => {}
+        }
+        let Some(owner) = path.child_by_field_name("path") else {
+            return;
+        };
+        let Some(name) = path.child_by_field_name("name") else {
+            return;
+        };
+        let qualifier = if owner.utf8_text(&state.source) == Ok("Self") {
+            let Some(ty) = Self::enclosing_impl_type(state) else {
+                return;
+            };
+            ty
+        } else {
+            state.node_text(owner)
+        };
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: caller.to_string(),
+            reference_name: format!("{qualifier}::{}", state.node_text(name)),
+            reference_kind: EdgeKind::Uses,
+            line: path.start_position().row as u32,
+            column: path.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        });
+    }
+
+    fn extract_call_sites(
         state: &mut ExtractionState,
         node: TsNode<'_>,
         fn_node_id: &str,
-        var_types: &std::collections::HashMap<String, String>,
+        variables: &mut HashMap<String, String>,
     ) {
-        let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.kind() == "call_expression" {
-                    if let Some(func) = child.child_by_field_name("function") {
-                        if func.kind() == "field_expression" {
-                            if let (Some(recv), Some(field)) = (
-                                func.child_by_field_name("value"),
-                                func.child_by_field_name("field"),
-                            ) {
-                                if field.kind() == "field_identifier" {
-                                    let ty = match recv.kind() {
-                                        "self" => var_types.get("self").cloned(),
-                                        "identifier" => {
-                                            var_types.get(&state.node_text(recv)).cloned()
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(ty) = ty {
-                                        let method = state.node_text(field);
-                                        state.unresolved_refs.push(UnresolvedRef {
-                                            from_node_id: fn_node_id.to_string(),
-                                            reference_name: format!("{ty}::{method}"),
-                                            reference_kind: EdgeKind::Calls,
-                                            line: child.start_position().row as u32,
-                                            column: child.start_position().column as u32,
-                                            file_path: state.file_path.clone(),
-                                        });
-                                    }
-                                }
-                            }
+        let mut previous = Vec::new();
+        let mut previous_imports = Vec::new();
+        if node.kind() == "block" {
+            for (name, path) in state.imports_in(node) {
+                let old = state.imports.insert(name.clone(), path);
+                previous_imports.push((name, old));
+            }
+        }
+        if node.kind() == "closure_expression" {
+            if let Some(params) = node.child_by_field_name("parameters") {
+                let mut cursor = params.walk();
+                for param in params.named_children(&mut cursor) {
+                    let pattern = param.child_by_field_name("pattern").unwrap_or(param);
+                    if let Some(name) = Self::binding_ident(state, pattern) {
+                        let old = variables.remove(&name);
+                        if let Some(ty) = param
+                            .child_by_field_name("type")
+                            .and_then(|ty| Self::normalize_type_name(&state.node_text(ty)))
+                        {
+                            variables.insert(name.clone(), state.expand_owner(ty));
                         }
+                        previous.push((name, old));
                     }
-                }
-                if child.kind() != "function_item" {
-                    Self::extract_typed_method_calls(state, child, fn_node_id, var_types);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
                 }
             }
         }
-    }
-
-    fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
                 match child.kind() {
+                    "scoped_identifier" | "scoped_type_identifier" => {
+                        Self::extract_variant_path(state, child, fn_node_id);
+                    }
+                    "let_declaration" => {
+                        Self::extract_call_sites(state, child, fn_node_id, variables);
+                        if let Some(name) = child
+                            .child_by_field_name("pattern")
+                            .and_then(|pat| Self::binding_ident(state, pat))
+                        {
+                            let ty = child
+                                .child_by_field_name("type")
+                                .and_then(|ty| Self::normalize_type_name(&state.node_text(ty)))
+                                .or_else(|| {
+                                    Self::infer_expr_type(
+                                        state,
+                                        child.child_by_field_name("value")?,
+                                        variables.get("self").map(String::as_str),
+                                    )
+                                });
+                            let old = variables.remove(&name);
+                            if let Some(ty) = ty {
+                                variables.insert(name.clone(), state.expand_owner(ty));
+                            }
+                            previous.push((name, old));
+                        }
+                    }
                     "call_expression" => {
                         if let Some(callee) = child.child_by_field_name("function") {
-                            let callee_name = state.node_text(callee);
+                            let typed = Self::receiver_call(state, callee, variables);
+                            let callee_name = typed.unwrap_or_else(|| {
+                                let name = Self::callee_name(state, callee);
+                                if callee.kind() == "scoped_identifier" {
+                                    if let (Some(method), Some(owner)) =
+                                        (name.strip_prefix("Self::"), variables.get("self"))
+                                    {
+                                        format!("{owner}::{method}")
+                                    } else {
+                                        state.expand_owner(name)
+                                    }
+                                } else {
+                                    name
+                                }
+                            });
                             state.unresolved_refs.push(UnresolvedRef {
                                 from_node_id: fn_node_id.to_string(),
                                 reference_name: callee_name.clone(),
@@ -1632,12 +1752,18 @@ impl RustExtractor {
                             });
                             // For dot-calls (e.g. `instance.method()`), also emit
                             // a ref with just the method name so the resolver can
-                            // match it against impl method definitions.
+                            // match it against impl method definitions. A call on
+                            // `self` is known to be one from its first ref.
                             if let Some(method_name) = callee_name.rsplit('.').next() {
-                                if method_name != callee_name {
+                                if method_name != callee_name && !is_self_call(callee) {
+                                    let reference_name = if callee.kind() == "field_expression" {
+                                        rust_calls::encode_method(method_name)
+                                    } else {
+                                        method_name.to_string()
+                                    };
                                     state.unresolved_refs.push(UnresolvedRef {
                                         from_node_id: fn_node_id.to_string(),
-                                        reference_name: method_name.to_string(),
+                                        reference_name,
                                         reference_kind: EdgeKind::Calls,
                                         line: child.start_position().row as u32,
                                         column: child.start_position().column as u32,
@@ -1647,7 +1773,7 @@ impl RustExtractor {
                             }
                         }
                         // Also recurse into the call expression for nested calls.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites(state, child, fn_node_id, variables);
                     }
                     "macro_invocation" => {
                         let macro_name = child.child_by_field_name("macro").map_or_else(
@@ -1657,16 +1783,20 @@ impl RustExtractor {
                             },
                             |n| state.node_text(n),
                         );
+                        let is_cfg_macro = macro_name == CFG_MACRO;
                         state.unresolved_refs.push(UnresolvedRef {
                             from_node_id: fn_node_id.to_string(),
-                            reference_name: macro_name,
+                            reference_name: rust_calls::encode_macro(&macro_name),
                             reference_kind: EdgeKind::Calls,
                             line: child.start_position().row as u32,
                             column: child.start_position().column as u32,
                             file_path: state.file_path.clone(),
                         });
                         // Recurse into macro arguments to find nested calls.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        // `cfg!` takes a condition, which has none.
+                        if !is_cfg_macro {
+                            Self::extract_call_sites(state, child, fn_node_id, variables);
+                        }
                     }
                     // Inside a macro's token_tree, the grammar does not produce
                     // call_expression nodes. Instead, a function call appears as
@@ -1675,16 +1805,29 @@ impl RustExtractor {
                     // "(5)"). Detect that pattern and emit Calls edges, then recurse
                     // into the token_tree to handle further nesting.
                     "token_tree" => {
-                        Self::extract_calls_in_token_tree(state, child, fn_node_id);
+                        Self::extract_calls_in_token_tree(state, child, fn_node_id, variables);
                     }
                     // Skip nested function definitions — they are handled separately.
-                    "function_item" => {}
+                    // `#[cfg(not(windows))]` on a statement calls nothing.
+                    "function_item" | "attribute_item" | "inner_attribute_item" => {}
                     _ => {
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites(state, child, fn_node_id, variables);
                     }
                 }
                 if !cursor.goto_next_sibling() {
                     break;
+                }
+            }
+        }
+        for (map, changes) in [
+            (variables, previous),
+            (&mut state.imports, previous_imports),
+        ] {
+            for (name, old) in changes.into_iter().rev() {
+                if let Some(value) = old {
+                    map.insert(name, value);
+                } else {
+                    map.remove(&name);
                 }
             }
         }
@@ -1693,11 +1836,13 @@ impl RustExtractor {
     /// Scan the children of a `token_tree` node (macro argument list) for
     /// function-call patterns: an `identifier` immediately followed by a
     /// `token_tree` sibling is treated as a call.  We also recurse into nested
-    /// `token_tree` nodes so that deeply-nested calls are found too.
+    /// `token_tree` nodes so that deeply-nested calls are found too, except into
+    /// attributes and `cfg` conditions.
     fn extract_calls_in_token_tree(
         state: &mut ExtractionState,
         node: TsNode<'_>,
         fn_node_id: &str,
+        variables: &mut HashMap<String, String>,
     ) {
         // Collect the named children so we can look ahead by one position.
         let mut children = Vec::new();
@@ -1714,10 +1859,27 @@ impl RustExtractor {
         let mut i = 0;
         while i < children.len() {
             let cur = children[i];
+            if is_condition_or_attribute(&children, i, &state.source) {
+                // `any(unix, feature = "x")` in a condition calls nothing.
+                i += 2;
+                continue;
+            }
             if cur.kind() == "identifier" {
                 // Check whether the next sibling is a token_tree (call arguments).
                 if i + 1 < children.len() && children[i + 1].kind() == "token_tree" {
-                    let callee_name = state.node_text(cur);
+                    let mut callee_name = state.node_text(cur);
+                    if i > 0 && children[i - 1].kind() == "." {
+                        callee_name = if let Some(ty) = i
+                            .checked_sub(2)
+                            .and_then(|index| variables.get(&state.node_text(children[index])))
+                        {
+                            rust_calls::typed_method(ty, &callee_name)
+                        } else if i > 1 && children[i - 2].kind() == SELF_KIND {
+                            rust_calls::self_call(&callee_name)
+                        } else {
+                            rust_calls::encode_method(&callee_name)
+                        };
+                    }
                     state.unresolved_refs.push(UnresolvedRef {
                         from_node_id: fn_node_id.to_string(),
                         reference_name: callee_name,
@@ -1727,16 +1889,21 @@ impl RustExtractor {
                         file_path: state.file_path.clone(),
                     });
                     // Recurse into the argument token_tree for further nested calls.
-                    Self::extract_calls_in_token_tree(state, children[i + 1], fn_node_id);
+                    Self::extract_calls_in_token_tree(
+                        state,
+                        children[i + 1],
+                        fn_node_id,
+                        variables,
+                    );
                     i += 2; // skip the token_tree we just handled
                     continue;
                 }
             } else if cur.kind() == "token_tree" {
                 // Standalone token_tree (e.g. `{…}` or `(…)` block) — recurse.
-                Self::extract_calls_in_token_tree(state, cur, fn_node_id);
+                Self::extract_calls_in_token_tree(state, cur, fn_node_id, variables);
             } else if cur.kind() == "macro_invocation" {
                 // Nested macro inside a macro — handled via extract_call_sites.
-                Self::extract_call_sites(state, cur, fn_node_id);
+                Self::extract_call_sites(state, cur, fn_node_id, variables);
             }
             i += 1;
         }
@@ -2047,6 +2214,14 @@ fn is_item_macro_position(node: TsNode<'_>) -> bool {
     )
 }
 
+/// Whether `callee` is `self.method`.
+fn is_self_call(callee: TsNode<'_>) -> bool {
+    callee.kind() == "field_expression"
+        && callee
+            .child_by_field_name("value")
+            .is_some_and(|receiver| receiver.kind() == SELF_KIND)
+}
+
 /// Returns the argument `token_tree` child of a `macro_invocation`.
 fn find_token_tree(node: TsNode<'_>) -> Option<TsNode<'_>> {
     let mut cursor = node.walk();
@@ -2183,6 +2358,60 @@ fn is_keyword_text(node: &TsNode<'_>, source: &[u8], expected: &str) -> bool {
             .is_some_and(|bytes| bytes == expected.as_bytes())
 }
 
+/// Whether the token at `index` and the `token_tree` after it are an attribute,
+/// the argument of `cfg!`, or a condition such as `any(unix, feature = "x")` or
+/// `not(unix) => ...`.
+///
+/// Macros of the project can take conditions as well, so these are recognised
+/// by their content.
+fn is_condition_or_attribute(tokens: &[TsNode<'_>], index: usize, source: &[u8]) -> bool {
+    let Some(arguments) = tokens
+        .get(index + 1)
+        .filter(|next| next.kind() == "token_tree")
+    else {
+        return false;
+    };
+    let token = tokens[index];
+    let previous = |distance: usize| tokens.get(index.checked_sub(distance)?);
+    match token.kind() {
+        "#" => is_bracketed_token_tree(*arguments),
+        "!" => previous(1).is_some_and(|name| {
+            (name.kind() == "#" && is_bracketed_token_tree(*arguments))
+                || is_keyword_text(name, source, CFG_MACRO)
+        }),
+        _ => {
+            let is_arm = tokens
+                .get(index + 2)
+                .is_some_and(|next| next.kind() == "=>");
+            is_condition_name(&token, source) && (is_arm || states_condition(*arguments, source))
+        }
+    }
+}
+
+fn is_condition_name(token: &TsNode<'_>, source: &[u8]) -> bool {
+    CONDITION_NAMES
+        .iter()
+        .any(|name| is_keyword_text(token, source, name))
+}
+
+/// Whether the arguments contain `key = "value"`, directly or in a nested
+/// condition. No function call does.
+fn states_condition(arguments: TsNode<'_>, source: &[u8]) -> bool {
+    let mut cursor = arguments.walk();
+    let tokens: Vec<TsNode<'_>> = arguments.children(&mut cursor).collect();
+    let has_value = tokens.windows(3).any(|window| {
+        window[0].kind() == "identifier"
+            && window[1].kind() == "="
+            && window[2].kind() == "string_literal"
+    });
+    has_value
+        || tokens.windows(2).any(|window| {
+            window[1].kind() == "token_tree"
+                && is_condition_name(&window[0], source)
+                && states_condition(window[1], source)
+        })
+}
+
 /// Rejects expression-like trees (such as `if flag { fn f() {} }`) that
 /// tree-sitter accepts without syntax errors at `source_file` scope even though
 /// they are not valid item declarations.
@@ -2317,7 +2546,7 @@ fn qualify_impl_self_types(state: &mut ExtractionState) {
 /// The names a `use` tree binds, each with the path it stands for:
 /// `a::b::C` binds `C`, `a::{B, c::D as E}` binds `B` and `E`. Glob
 /// imports and `self` bind no single name and are skipped.
-fn use_bindings(tree: &str) -> Vec<(String, String)> {
+pub(crate) fn use_bindings(tree: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     collect_use_bindings("", tree.trim(), &mut out);
     out

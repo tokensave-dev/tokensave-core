@@ -95,6 +95,14 @@ AFTER DELETE ON edges WHEN OLD.kind = 'implements' BEGIN
 END;
 ";
 
+/// Drops what [`TRAIT_DISPATCH_TRIGGERS_SQL`] creates.
+pub(crate) const DROP_TRAIT_DISPATCH_TRIGGERS_SQL: &str = r"
+DROP TRIGGER IF EXISTS trait_dispatch_call_insert;
+DROP TRIGGER IF EXISTS trait_dispatch_implements_insert;
+DROP TRIGGER IF EXISTS trait_dispatch_call_delete;
+DROP TRIGGER IF EXISTS trait_dispatch_implements_delete;
+";
+
 /// Returns the highest schema version this build knows how to produce.
 #[must_use]
 pub const fn latest_version() -> u32 {

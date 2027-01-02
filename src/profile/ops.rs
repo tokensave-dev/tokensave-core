@@ -115,6 +115,10 @@ op_enum! {
         SearchExecutableBodies => "search_executable_bodies",
         /// Incoming call counts for ranking.
         BatchIncomingCallCounts => "batch_incoming_call_counts",
+        /// Names of the nodes that several nodes call.
+        CalleeNames => "callee_names",
+        /// Different callers of several nodes.
+        DistinctCallerCounts => "distinct_caller_counts",
         /// Dead-code candidate query.
         FindDeadCode => "find_dead_code",
         /// Live `GDScript` override query.

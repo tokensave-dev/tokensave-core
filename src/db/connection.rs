@@ -399,8 +399,10 @@ impl Database {
     pub(super) async fn isolated_writer(&self) -> Result<Connection> {
         let conn = self.database.connect()?;
         conn.busy_timeout(busy_timeout())?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
-            .await?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA recursive_triggers = ON;",
+        )
+        .await?;
         let mut rows = self.conn.query("PRAGMA query_only", ()).await?;
         let query_only = match rows.next().await? {
             Some(row) => row.get::<i64>(0)? != 0,
@@ -561,6 +563,10 @@ impl Database {
 
     /// Applies performance-oriented `SQLite` pragmas.
     ///
+    /// `recursive_triggers` makes `INSERT OR REPLACE` run the delete trigger
+    /// for the row it replaces. Without it the full-text index keeps the old
+    /// row's entry, and a later symbol that reuses the row number matches it.
+    ///
     /// `cache_size` and `mmap_size` are scaled to the on-disk DB size so
     /// small projects don't pay the 320 MB baseline of a large project.
     async fn apply_pragmas(conn: &Connection, db_file_size: u64) -> Result<()> {
@@ -570,6 +576,7 @@ impl Database {
             "PRAGMA page_size = 8192;
              PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA recursive_triggers = ON;
              PRAGMA busy_timeout = {busy_ms};
              PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -{cache_kb};
@@ -585,7 +592,8 @@ impl Database {
     }
 
     /// Drops secondary indexes, disables fsync/FK, and clears FTS for fast
-    /// bulk loading. Callers should insert data sorted by PK so the primary
+    /// bulk loading. `delete-all` also drops entries whose row is gone, which
+    /// `DELETE FROM` leaves in an external-content table. Callers should insert data sorted by PK so the primary
     /// B-tree gets sequential appends. Call `end_bulk_load` afterwards to
     /// rebuild indexes in one optimized pass.
     pub async fn begin_bulk_load(&self) -> Result<()> {
@@ -613,7 +621,7 @@ impl Database {
              DROP TRIGGER IF EXISTS trait_dispatch_implements_insert;
              DROP TRIGGER IF EXISTS trait_dispatch_call_delete;
              DROP TRIGGER IF EXISTS trait_dispatch_implements_delete;
-             DELETE FROM nodes_fts;",
+             INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all');",
             )
             .await
             .map_err(|e| TokenSaveError::Database {

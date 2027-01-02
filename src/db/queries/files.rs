@@ -200,6 +200,6 @@ impl Database {
 
     /// Deletes a file record and cascades to delete its nodes first.
     pub async fn delete_file(&self, path: &str) -> Result<()> {
-        self.delete_file_graph(path, true).await
+        self.delete_file_graph(path, FileRows::All).await
     }
 }

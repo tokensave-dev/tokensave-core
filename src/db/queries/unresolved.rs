@@ -458,6 +458,7 @@ impl Database {
             let spelling = crate::extraction::java_calls::spelling(raw);
             let spelling = crate::extraction::python_imports::spelling(spelling);
             let spelling = crate::extraction::cpp_overloads::spelling(spelling);
+            let spelling = crate::extraction::rust_calls::spelling(spelling);
             if spelling.len() != raw.len() {
                 *raw = spelling.to_string();
             }

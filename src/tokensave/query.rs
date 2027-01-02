@@ -13,6 +13,10 @@ impl TokenSave {
     /// references (`use`, `module`, annotation usages) that happen to share
     /// the same name. BM25 alone does not distinguish kinds, so a `use foo`
     /// statement could outrank the actual `pub fn foo()` definition.
+    ///
+    /// For a query of several words, a shared function that a match calls is
+    /// listed directly after that match if its name fits the query equally
+    /// well. It carries the score of the match.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
         self.search_ranked(query, limit, None).await
     }
@@ -150,7 +154,11 @@ impl TokenSave {
         }
 
         ranked.truncate(limit);
-        Ok(ranked)
+        let mut listed = self
+            .list_shared_callees(trimmed_query, ranked, paths_json)
+            .await?;
+        listed.truncate(limit);
+        Ok(listed)
     }
 
     pub fn file_matches_language(&self, path: &str, language: Option<&str>) -> bool {

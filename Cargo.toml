@@ -3,7 +3,7 @@ name = "tokensave-core"
 # Versioned independently of the `tokensave` CLI. The version stamped into
 # persisted index state is `host::version()`, which defaults to
 # `host::DEFAULT_HOST_VERSION`, not to this version.
-version = "0.1.12"
+version = "0.1.14"
 edition = "2021"
 rust-version = "1.95.0"
 description = "Code intelligence engine behind TokenSave: tree-sitter extraction, reference resolution, a libSQL code graph, graph queries and context assembly"
@@ -118,6 +118,9 @@ tree-sitter-hlsl = { version = "0.2.0", optional = true }
 tree-sitter-systemverilog = { version = "0.5", optional = true }
 tree-sitter-hcl = { version = "1.1", optional = true }
 tree-sitter-html = "0.23"
+# Not used directly: raises the minimum of tokensave-medium-treesitters, because
+# 0.7.3 and 0.7.4 parse some whole files as one error node (tokensave-cli#1550).
+tree-sitter-swift = "0.7.5"
 tree-sitter-css = { version = "0.25", optional = true }
 tree-sitter-vhdl = { version = "1.4", optional = true }
 # SAP ABAP grammar (MIT, mkoval1/tree-sitter-abap packaged by the sqry project).

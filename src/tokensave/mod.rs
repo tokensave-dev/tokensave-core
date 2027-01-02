@@ -36,6 +36,7 @@ mod memory;
 mod query;
 mod rename;
 mod runtime;
+mod shared_callee;
 mod staleness;
 mod tracked_files;
 mod util;

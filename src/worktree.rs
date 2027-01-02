@@ -26,6 +26,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod submodules;
+pub use submodules::{discover_submodules, Submodule, SubmoduleState};
+
 /// A mismatch between the caller's git working tree and the resolved
 /// tokensave index root.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,6 +12,7 @@ mod java_extractor;
 mod kotlin_extractor;
 mod python_extractor;
 pub(crate) mod python_imports;
+pub(crate) mod rust_calls;
 mod rust_extractor;
 mod scala_extractor;
 mod svelte_extractor;
@@ -150,6 +151,7 @@ pub use java_extractor::JavaExtractor;
 pub(crate) use java_extractor::JAVA_LOCAL_CALL_REF_PREFIX;
 pub use kotlin_extractor::KotlinExtractor;
 pub use python_extractor::PythonExtractor;
+pub(crate) use rust_extractor::use_bindings;
 #[cfg(feature = "lang-rattle")]
 pub use rust_extractor::RattleExtractor;
 pub use rust_extractor::RustExtractor;

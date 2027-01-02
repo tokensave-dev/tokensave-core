@@ -172,6 +172,11 @@ pub struct UserConfig {
     #[serde(default)]
     pub upgrade_prerelease: bool,
 
+    /// Let explicit initialization include checked-out Git submodules.
+    /// Defaults to false. Hosts decide when to invoke discovery.
+    #[serde(default)]
+    pub init_submodules: bool,
+
     /// The tool areas that the MCP server never lists: any of `analysis`,
     /// `edit`, `git`, `memory` and `navigate`. Use it when another MCP server
     /// already supplies the tools of an area. The core toolset, the full
@@ -385,6 +390,7 @@ impl Default for UserConfig {
             auto_init: true,
             caveman_compatibility: false,
             upgrade_prerelease: false,
+            init_submodules: false,
             disabled_tool_areas: Vec::new(),
             cpu_usage: None,
             state_dir: None,
@@ -425,6 +431,8 @@ pub(crate) struct ConfigFile {
     caveman_compatibility: bool,
     #[serde(default)]
     upgrade_prerelease: bool,
+    #[serde(default)]
+    init_submodules: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disabled_tool_areas: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +465,7 @@ impl ConfigFile {
             auto_init: c.auto_init,
             caveman_compatibility: c.caveman_compatibility,
             upgrade_prerelease: c.upgrade_prerelease,
+            init_submodules: c.init_submodules,
             disabled_tool_areas: c.disabled_tool_areas.clone(),
             cpu_usage: c.cpu_usage,
             state_dir: c.state_dir.clone(),
@@ -1367,6 +1376,7 @@ impl UserConfig {
             || self.auto_init != base.auto_init
             || self.caveman_compatibility != base.caveman_compatibility
             || self.upgrade_prerelease != base.upgrade_prerelease
+            || self.init_submodules != base.init_submodules
             || self.disabled_tool_areas != base.disabled_tool_areas
             || self.cpu_usage != base.cpu_usage
             || self.state_dir != base.state_dir
@@ -1444,6 +1454,11 @@ impl UserConfig {
                 on_disk.upgrade_prerelease
             } else {
                 self.upgrade_prerelease
+            },
+            init_submodules: if self.init_submodules == base.init_submodules {
+                on_disk.init_submodules
+            } else {
+                self.init_submodules
             },
             disabled_tool_areas: if self.disabled_tool_areas == base.disabled_tool_areas {
                 on_disk.disabled_tool_areas
@@ -1634,6 +1649,7 @@ mod tests {
             auto_init: false,
             caveman_compatibility: true,
             upgrade_prerelease: true,
+            init_submodules: true,
             disabled_tool_areas: vec!["memory".to_string()],
             cpu_usage: Some(crate::cpu::CpuUsage::Low),
             state_dir: Some("~/tokensave-state".to_string()),
@@ -1708,6 +1724,26 @@ mod tests {
         assert!(!auto_init_setting());
         let text = std::fs::read_to_string(config_path().unwrap()).unwrap();
         assert!(text.contains("auto_init = false"), "{text}");
+    }
+
+    #[test]
+    fn init_submodules_is_opt_in_and_survives_an_unrelated_save() {
+        let _home = test_home();
+        // Both writers must load the same existing config as their merge baseline.
+        assert!(UserConfig::default().save());
+        let mut config = UserConfig::load();
+        assert!(!config.init_submodules);
+        let mut concurrent = UserConfig::load();
+        config.init_submodules = true;
+        assert!(config.save());
+        concurrent.auto_init = false;
+        assert!(concurrent.save());
+        let saved = UserConfig::load();
+        assert!(saved.init_submodules);
+        assert!(!saved.auto_init);
+        assert!(!std::fs::read_to_string(state_path().unwrap())
+            .unwrap()
+            .contains("init_submodules"));
     }
 
     #[test]

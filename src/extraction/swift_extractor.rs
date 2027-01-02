@@ -610,18 +610,17 @@ impl SwiftExtractor {
         state.node_stack.pop();
     }
 
-    /// Visit enum body children, extracting enum entries as `EnumVariant` nodes.
+    /// Visit enum body children, extracting enum entries as `EnumVariant` nodes
+    /// and all other members, such as nested types, as in any other type body.
     fn visit_enum_body(state: &mut ExtractionState, scope: &mut SwiftScope, body: TsNode<'_>) {
         let mut cursor = body.walk();
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                match child.kind() {
-                    "enum_entry" => Self::visit_enum_entry(state, child),
-                    "function_declaration" => Self::visit_function(state, scope, child),
-                    "init_declaration" => Self::visit_init(state, scope, child),
-                    "property_declaration" => Self::visit_property(state, scope, child),
-                    _ => {}
+                if child.kind() == "enum_entry" {
+                    Self::visit_enum_entry(state, child);
+                } else {
+                    Self::visit_node(state, scope, child);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -2053,13 +2052,21 @@ impl SwiftExtractor {
         names
     }
 
-    /// Whether `node` is the member in `.member` leading-dot shorthand (e.g. `.body`).
-    fn is_leading_dot_shorthand(node: TsNode<'_>) -> bool {
-        node.parent().is_some_and(|p| {
-            p.kind() == "prefix_expression"
-                && p.child_by_field_name("operation")
-                    .is_some_and(|op| op.kind() == ".")
-        })
+    /// Whether `node` starts a leading-dot member expression such as `.body.weight()`.
+    fn is_leading_dot_shorthand(mut node: TsNode<'_>) -> bool {
+        // The grammar can put the entire navigation chain under the dot prefix.
+        while let Some(parent) = node.parent() {
+            if parent.kind() != "navigation_expression"
+                || parent.child_by_field_name("target") != Some(node)
+            {
+                return parent.kind() == "prefix_expression"
+                    && parent
+                        .child_by_field_name("operation")
+                        .is_some_and(|op| op.kind() == ".");
+            }
+            node = parent;
+        }
+        false
     }
 
     /// Whether `call_node` is a subscript (`receiver[idx]`) rather than a call (`receiver(...)`).

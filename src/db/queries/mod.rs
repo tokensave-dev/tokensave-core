@@ -18,9 +18,10 @@ mod fingerprints;
 mod metadata;
 mod nodes;
 mod routes;
+use nodes::FileRows;
 pub use nodes::NodeFilter;
 mod search;
-pub(crate) use search::to_fts_match_query;
+pub(crate) use search::{to_fts_match_query, CalleeName};
 mod stats;
 mod unresolved;
 
@@ -134,10 +135,11 @@ pub(crate) fn get_string_lossy(
 }
 
 /// The source spelling of the reference name in the second column of a query,
-/// without the argument count that a C++ call may carry.
+/// without the argument count of a C++ call or the form of a Rust call.
 fn reference_spelling(row: &libsql::Row) -> String {
     let raw = get_string_lossy(row, 1).unwrap_or_default();
     let spelling = crate::extraction::cpp_overloads::spelling(&raw);
+    let spelling = crate::extraction::rust_calls::spelling(spelling);
     if spelling.len() == raw.len() {
         raw
     } else {
@@ -211,11 +213,12 @@ pub(crate) fn row_to_unresolved_ref(
 }
 
 /// Replaces a name with its spelling in the source, without what only the
-/// resolver reads: the argument count of a C++ call or the import behind a
-/// Python reference.
+/// resolver reads: the argument count of a C++ call, the import behind a Python
+/// reference or the form of a Rust call.
 fn remove_call_evidence(reference: &mut UnresolvedRef) {
     let spelling = crate::extraction::cpp_overloads::spelling(&reference.reference_name);
     let spelling = crate::extraction::python_imports::spelling(spelling);
+    let spelling = crate::extraction::rust_calls::spelling(spelling);
     if spelling.len() != reference.reference_name.len() {
         reference.reference_name = spelling.to_string();
     }

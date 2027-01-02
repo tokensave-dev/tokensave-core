@@ -215,6 +215,23 @@ followed, ask the maintainer to resolve the conflict before acting.
 - Review existing issues and changes before opening new ones. Record relevant
   checks and their results in the pull request.
 
+### Organization-wide pull request reviews
+
+When asked to review pull requests across `tokensave-dev`, enumerate open
+pull requests in every repository in the organization and apply any filters
+the requester specified. Submit reviews through GitHub's built-in pull
+request review feature.
+
+Submit each GitHub pull request review using an authorized session for the
+requester's GitHub account. Before submission, verify that GitHub reports the
+requester's login for the credentials that will submit the review. With GitHub
+CLI, check `gh api user --jq .login` using the same credentials and host.
+
+If the requester's login is unknown or an authorized session for that account
+is unavailable, provide the review findings privately to the requester and
+leave the GitHub review unsubmitted. Never submit the review under a bot,
+GitHub App, or another person's account as a fallback.
+
 ### Organization-wide GitHub issue label colors
 
 When creating, applying or maintaining issue labels in any `tokensave-dev`

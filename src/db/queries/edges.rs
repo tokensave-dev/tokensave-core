@@ -1,5 +1,6 @@
 //! Edge queries and graph-edge lookups.
 use super::*;
+use crate::db::migrations::{DROP_TRAIT_DISPATCH_TRIGGERS_SQL, TRAIT_DISPATCH_TRIGGERS_SQL};
 use crate::extraction::python_imports::ImportEvidence;
 use crate::profile::{DbOp, ResolvePhase};
 use crate::resolution::js_specifier::ModuleClass;
@@ -161,6 +162,24 @@ fn non_code_extension_exclusion_sql() -> String {
 // ---------------------------------------------------------------------------
 // Edge operations
 // ---------------------------------------------------------------------------
+
+/// Fills the reverse-dispatch caller map from the edges.
+const REBUILD_TRAIT_DISPATCH_CALLERS: &str = "DELETE FROM trait_dispatch_callers;
+    INSERT OR IGNORE INTO trait_dispatch_callers
+        (concrete_method_id, trait_method_id, caller_id, line)
+    SELECT concrete.id, trait_method.id, call.source, COALESCE(call.line, -1)
+      FROM edges dispatch
+      JOIN nodes trait_method
+        ON trait_method.parent_id = dispatch.target
+       AND trait_method.kind IN ('method', 'function')
+      JOIN nodes concrete
+        ON concrete.parent_id = dispatch.source
+       AND concrete.name = trait_method.name
+       AND concrete.kind IN ('method', 'function')
+      JOIN edges call
+        ON call.target = trait_method.id
+       AND call.kind = 'calls'
+     WHERE dispatch.kind = 'implements';";
 
 impl Database {
     /// Rebuilds every `reopens` edge: Ruby reopenings and C# `partial`
@@ -632,30 +651,27 @@ impl Database {
     /// only two indexed probes.
     pub async fn rebuild_trait_dispatch_callers(&self) -> Result<()> {
         self.conn()
-            .execute_batch(
-                "DELETE FROM trait_dispatch_callers;
-                 INSERT OR IGNORE INTO trait_dispatch_callers
-                     (concrete_method_id, trait_method_id, caller_id, line)
-                 SELECT concrete.id, trait_method.id, call.source, COALESCE(call.line, -1)
-                   FROM edges dispatch
-                   JOIN nodes trait_method
-                     ON trait_method.parent_id = dispatch.target
-                    AND trait_method.kind IN ('method', 'function')
-                   JOIN nodes concrete
-                     ON concrete.parent_id = dispatch.source
-                    AND concrete.name = trait_method.name
-                    AND concrete.kind IN ('method', 'function')
-                   JOIN edges call
-                     ON call.target = trait_method.id
-                    AND call.kind = 'calls'
-                  WHERE dispatch.kind = 'implements';",
-            )
+            .execute_batch(REBUILD_TRAIT_DISPATCH_CALLERS)
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to rebuild reverse trait dispatch callers: {e}"),
                 operation: "rebuild_trait_dispatch_callers".to_string(),
             })?;
         self.refresh_trait_dispatch_callers().await?;
+        Ok(())
+    }
+
+    /// Empties the reverse-dispatch caller map before many edges are deleted: a
+    /// trigger reads the whole table for every deleted call.
+    ///
+    /// The caller has to finish with [`Self::rebuild_trait_dispatch_callers`]. A
+    /// sync that is interrupted before leaves the resolution pending, and the
+    /// next one rebuilds the map.
+    pub(crate) async fn clear_trait_dispatch_callers(&self) -> Result<()> {
+        let _write_guard = self.lock_writes().await;
+        self.conn()
+            .execute("DELETE FROM trait_dispatch_callers", ())
+            .await?;
         Ok(())
     }
 
@@ -2301,6 +2317,10 @@ impl Database {
             .map(ResolvedBy::code)
             .collect();
         let owned_codes = serde_json::to_string(&owned_codes)?;
+        // For a row that comes or goes, the triggers can read all calls or the
+        // whole caller map. The map is filled again before the commit, and a
+        // rollback restores the triggers.
+        tx.execute_batch(DROP_TRAIT_DISPATCH_TRIGGERS_SQL).await?;
         let scope = "resolved_by IN (SELECT value FROM json_each(?1))";
         clear_overlapping_resolution(&tx, scope, params![owned_codes.as_str()]).await?;
         let deleted = tx
@@ -2328,6 +2348,8 @@ impl Database {
         let inserted = Self::insert_resolution_edges(&tx, &variant_edges).await?;
         variants.add_rows(0, inserted);
         variants.finish();
+        tx.execute_batch(REBUILD_TRAIT_DISPATCH_CALLERS).await?;
+        tx.execute_batch(TRAIT_DISPATCH_TRIGGERS_SQL).await?;
 
         let mut ambiguities = crate::profile::span(ResolvePhase::AmbiguityWrite);
         tx.execute("DELETE FROM ambiguous_calls", ()).await?;
@@ -2697,6 +2719,24 @@ mod invalidation_tests {
         (dir, db)
     }
 
+    /// The definitions of the triggers that maintain the reverse-dispatch map.
+    async fn trait_dispatch_triggers(db: &Database) -> Vec<String> {
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT sql FROM sqlite_master
+                  WHERE type = 'trigger' AND name LIKE 'trait_dispatch_%' ORDER BY name",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            found.push(row.get(0).unwrap());
+        }
+        found
+    }
+
     #[tokio::test]
     async fn full_replacement_rolls_back_edges_and_ambiguities_on_write_failure() {
         let (_dir, db) = fixture().await;
@@ -2735,6 +2775,8 @@ mod invalidation_tests {
             .unwrap();
 
         let previous = edges(&db).await;
+        let dispatch_triggers = trait_dispatch_triggers(&db).await;
+        assert_eq!(dispatch_triggers.len(), 4);
         let replacements = [Edge {
             source: "c".into(),
             target: "run2".into(),
@@ -2756,6 +2798,7 @@ mod invalidation_tests {
             .unwrap_err();
         assert!(error.to_string().contains("test write failure"), "{error}");
         assert_eq!(edges(&db).await, previous);
+        assert_eq!(trait_dispatch_triggers(&db).await, dispatch_triggers);
         assert_eq!(
             db.get_ambiguous_calls(None, 10).await.unwrap()[0].reference_name,
             "old"
@@ -2776,6 +2819,7 @@ mod invalidation_tests {
                 row("d", "stop", "calls", 2),
             ]
         );
+        assert_eq!(trait_dispatch_triggers(&db).await, dispatch_triggers);
         let saved = db.get_ambiguous_calls(None, 10).await.unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].reference_name, "new");
